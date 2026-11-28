@@ -10,15 +10,18 @@ app.use(cors());
 app.use(express.json());
 app.use('/profile-images', express.static(path.join(__dirname, '..', 'server', 'resources', 'profile-images')));
 app.use('/comment-images', express.static(path.join(__dirname, '..', 'server', 'resources', 'comment-images')));
+app.use('/publication-images', express.static(path.join(__dirname, '..', 'server', 'resources', 'publication-images')));
 
 // IMPORTACIÓN DE RUTAS MODULARIZADAS
 const inicioSesionRoutes = require('./routes/inicio-sesion');
 const registroUsuarioRoutes = require('./routes/registro-usuario');
+const mensajesRoutes = require('./routes/mensajes');
 const dashboardPublicacionRoutes = require('./routes/dashboard-publicacion');
 
 // Montaje de las rutas en el prefijo /api
 app.use('/api/login', inicioSesionRoutes);
 app.use('/api/usuarios', registroUsuarioRoutes);
+app.use('/api/mensajes', mensajesRoutes);
 app.use('/api', dashboardPublicacionRoutes);
 
 // 1. MANEJO DE LIKES (Dar / Quitar Like)
@@ -53,31 +56,37 @@ app.post('/api/publicaciones/:id/like', async (req, res) => {
 
 // 2. CREAR COMENTARIO
 app.post('/api/publicaciones/:id/comentarios', async (req, res) => {
-  const publicacion_id = req.params.id;
+  const publicacion_id = Number(req.params.id);
   const { usuario_id, descripcion, imagen } = req.body;
+  const usuarioId = Number(usuario_id);
 
-  if (!descripcion || descripcion.trim() === '') {
+  if (!Number.isInteger(publicacion_id) || publicacion_id <= 0 ||
+      !Number.isInteger(usuarioId) || usuarioId <= 0) {
+    return res.status(400).json({ error: 'La publicación o el usuario no son válidos' });
+  }
+  if (!descripcion || typeof descripcion !== 'string' || descripcion.trim() === '') {
     return res.status(400).json({ error: 'El comentario no puede estar vacío' });
   }
+  const insertar = () => pool.query(
+    'INSERT INTO comentarios (usuario_id, publicacion_id, descripcion, imagen) VALUES (?, ?, ?, ?)',
+    [usuarioId, publicacion_id, descripcion.trim(), imagen || null],
+    (error, result) => {
+      if (error) {
+        console.error('Error al guardar el comentario:', error);
+        return res.status(500).json({ error: 'Error en el servidor al guardar el comentario' });
+      }
+      return res.status(201).json({
+        id: result.insertId,
+        usuario_id: usuarioId,
+        publicacion_id,
+        descripcion: descripcion.trim(),
+        imagen: imagen || null,
+        mensaje: 'Comentario guardado con éxito',
+      });
+    }
+  );
 
-  try {
-    const [result] = await pool.query(
-      'INSERT INTO comentarios (usuario_id, publicacion_id, descripcion, imagen) VALUES (?, ?, ?, ?)',
-      [usuario_id, publicacion_id, descripcion, imagen || null]
-    );
-
-    res.status(201).json({
-      id: result.insertId,
-      usuario_id,
-      publicacion_id,
-      descripcion,
-      imagen: imagen || null,
-      mensaje: 'Comentario guardado con éxito',
-    });
-  } catch (error) {
-    console.error('Error al guardar el comentario:', error);
-    res.status(500).json({ error: 'Error en el servidor al guardar el comentario' });
-  }
+  return insertar();
 });
 
 // INICIO DEL SERVIDOR (Siempre al final)

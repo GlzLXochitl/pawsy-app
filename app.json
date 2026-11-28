@@ -39,6 +39,12 @@
       ],
       "expo-image",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Pawsy necesita acceder a tus fotos para agregarlas a una publicación."
+        }
+      ],
+      [
         "expo-location",
         {
           "locationWhenInUsePermission": "Pawsy usa tu ubicación para mostrar avisos cercanos y publicar desde el lugar que elijas."

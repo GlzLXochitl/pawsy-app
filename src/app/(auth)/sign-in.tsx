@@ -53,7 +53,11 @@ export default function SignIn() {
 
       if (respuesta.ok) {
         const usuarioLogueado = datos.usuario || datos.user || datos;
-        signIn(usuarioLogueado);
+        if (typeof datos.token !== 'string' || !datos.token) {
+          setError('El servidor no pudo iniciar una sesión segura. Inténtalo nuevamente.');
+          return;
+        }
+        signIn(usuarioLogueado, datos.token);
         router.replace('/(app)/dashboard');
       } else {
         setError(datos.error || 'Usuario o contraseña incorrectos');

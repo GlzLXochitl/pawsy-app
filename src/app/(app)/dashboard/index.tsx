@@ -1,9 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import * as ImagePicker from 'expo-image-picker';
+import { File } from 'expo-file-system';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Platform,
   ScrollView,
   Text,
   TextInput,
@@ -18,6 +21,7 @@ import { useProfile } from '../../../context/ProfileContext';
 import { API_BASE_URL as API_URL } from '../../../config/api';
 import { geocodeAddress, getCurrentDeviceLocation, PawsyLocation } from '../../../config/location';
 import { MapLocationPicker } from '../../../components/map-location-picker';
+import { PublicationImageGallery } from '../../../components/publication-image-gallery';
 
 const DOG_IMAGE =
   'https://images.unsplash.com/photo-1552053831-71594a27632d?auto=format&fit=crop&w=900&q=85';
@@ -28,6 +32,7 @@ type Publicacion = {
   titulo?: string;
   descripcion?: string | null;
   imagen?: string | null;
+  imagenes?: string[];
   nombre_usuario?: string;
   nombre?: string;
   apellidos?: string;
@@ -40,15 +45,35 @@ type Publicacion = {
   comentarios_count?: number;
 };
 
+const MAX_PUBLICATION_IMAGES = 5;
+const MAX_PUBLICATION_IMAGE_SIZE = 5 * 1024 * 1024;
+
 type Comentario = {
   id: number;
   usuario_id: number;
   nombre_usuario?: string;
+  foto_perfil?: string | null;
   descripcion: string;
+  fecha_creacion?: string;
 };
 
 type PublicationLocationType = 'registrada' | 'actual' | 'personalizada';
 type PublicationLocation = PawsyLocation & { tipo: PublicationLocationType };
+
+function getCommentAvatarUrl(fotoPerfil?: string | null): string {
+  if (!fotoPerfil) return `${API_URL}/profile-images/default_avatar.png`;
+  if (fotoPerfil.startsWith('http')) return fotoPerfil;
+  if (fotoPerfil.startsWith('/profile-images/')) return `${API_URL}${fotoPerfil}`;
+  return `${API_URL}/profile-images/${encodeURIComponent(fotoPerfil)}`;
+}
+
+function formatCommentDate(value?: string): string {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? ''
+    : date.toLocaleString('es-MX', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
 
 export default function DashboardScreen() {
   const { user } = useAuth();
@@ -64,15 +89,58 @@ export default function DashboardScreen() {
   const [creating, setCreating] = useState(false);
   const [postTitle, setPostTitle] = useState('');
   const [postDescription, setPostDescription] = useState('');
-  const [postImage, setPostImage] = useState('');
+  const [postImages, setPostImages] = useState<ImagePicker.ImagePickerAsset[]>([]);
   const [postStatus, setPostStatus] = useState('En búsqueda');
   const [postLocationMode, setPostLocationMode] = useState<PublicationLocationType | null>(null);
   const [postLocation, setPostLocation] = useState<PublicationLocation | null>(null);
   const [resolvingPostLocation, setResolvingPostLocation] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
   const [openComments, setOpenComments] = useState<Record<number, boolean>>({});
+  const [replyTargets, setReplyTargets] = useState<Record<number, Comentario | null>>({});
   const [commentsCounts, setCommentsCounts] = useState<Record<number, number>>({});
   const [openPostMenu, setOpenPostMenu] = useState<number | null>(null);
+
+  const seleccionarImagenesPublicacion = async () => {
+    const remainingImages = MAX_PUBLICATION_IMAGES - postImages.length;
+    if (remainingImages <= 0) {
+      Alert.alert('Límite alcanzado', 'Puedes agregar hasta 5 fotos por publicación.');
+      return;
+    }
+
+    try {
+      if (Platform.OS !== 'web') {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert('Permiso necesario', 'Permite el acceso a tus fotos para agregarlas a una publicación.');
+          return;
+        }
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: remainingImages,
+        quality: 0.8,
+      });
+
+      if (result.canceled) return;
+
+      const oversizedImage = result.assets.find(
+        (asset) => asset.fileSize !== undefined && asset.fileSize > MAX_PUBLICATION_IMAGE_SIZE,
+      );
+      if (oversizedImage) {
+        Alert.alert('Imagen demasiado grande', 'Cada foto debe pesar 5 MB o menos.');
+        return;
+      }
+
+      setPostImages((current) => [...current, ...result.assets].slice(0, MAX_PUBLICATION_IMAGES));
+    } catch (error) {
+      Alert.alert(
+        'No se pudieron elegir las fotos',
+        error instanceof Error ? error.message : 'Revisa el acceso a tu galería e inténtalo de nuevo.',
+      );
+    }
+  };
 
   const cargarComentarios = useCallback(async (posts: Publicacion[]) => {
     await Promise.all(posts.map(async (post) => {
@@ -144,8 +212,13 @@ export default function DashboardScreen() {
   };
 
   const enviarComentario = async (postId: number) => {
-    const descripcion = (commentDrafts[postId] || '').trim();
-    if (!descripcion || !user?.id) return;
+    const texto = (commentDrafts[postId] || '').trim();
+    const parentComment = replyTargets[postId];
+    if (!texto || !user?.id) return;
+    const mention = parentComment ? `@${parentComment.nombre_usuario || 'usuario'}` : '';
+    const descripcion = mention && !texto.toLowerCase().startsWith(mention.toLowerCase())
+      ? `${mention} ${texto}`
+      : texto;
 
     try {
       const response = await fetch(`${API_URL}/api/publicaciones/${postId}/comentarios`, {
@@ -157,24 +230,17 @@ export default function DashboardScreen() {
       if (!response.ok) {
         throw new Error(created.error || 'No se pudo guardar el comentario.');
       }
-      setComments((prev) => ({
-        ...prev,
-        [postId]: [
-          ...(prev[postId] || []),
-          {
-            id: created.id || Date.now(),
-            usuario_id: user.id,
-            nombre_usuario: profile.usuario || 'Usuario',
-            descripcion,
-          },
-        ],
-      }));
+      const commentsResponse = await fetch(`${API_URL}/api/publicaciones/${postId}/comentarios`);
+      if (!commentsResponse.ok) throw new Error('El comentario se guardó, pero no se pudo actualizar la lista.');
+      const loadedComments = await commentsResponse.json();
+      setComments((prev) => ({ ...prev, [postId]: Array.isArray(loadedComments) ? loadedComments : [] }));
       setCommentsCounts((prev) => ({
         ...prev,
         [postId]: (prev[postId] ?? comments[postId]?.length ?? 0) + 1,
       }));
       setOpenComments((prev) => ({ ...prev, [postId]: true }));
       setCommentDrafts((prev) => ({ ...prev, [postId]: '' }));
+      setReplyTargets((prev) => ({ ...prev, [postId]: null }));
     } catch (commentError) {
       Alert.alert(
         'No se pudo enviar',
@@ -244,32 +310,48 @@ export default function DashboardScreen() {
     }
     setCreating(true);
     try {
+      const formData = new FormData();
+      formData.append('usuario_id', String(user.id));
+      formData.append('titulo', postTitle.trim() || 'Publicación');
+      formData.append('descripcion', postDescription.trim());
+      formData.append('estado', postStatus);
+      formData.append('ubicacion', JSON.stringify({
+        tipo: postLocation.tipo,
+        ciudad: postLocation.ciudad,
+        colonia: postLocation.colonia,
+        calle: postLocation.calle,
+        referencias: postLocation.referencias,
+        latitud: postLocation.latitude,
+        longitud: postLocation.longitude,
+      }));
+
+      for (const [index, asset] of postImages.entries()) {
+        const mimeType = asset.mimeType || 'image/jpeg';
+        const extension = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+        const fileName = asset.fileName || `foto-${index + 1}.${extension}`;
+
+        if (asset.file) {
+          formData.append('imagenes', asset.file, fileName);
+        } else if (Platform.OS === 'web') {
+          const imageResponse = await fetch(asset.uri);
+          if (!imageResponse.ok) throw new Error('No se pudo leer una de las fotos seleccionadas');
+          const imageBlob = await imageResponse.blob();
+          formData.append('imagenes', imageBlob, fileName);
+        } else {
+          formData.append('imagenes', new File(asset.uri));
+        }
+      }
+
       const response = await fetch(`${API_URL}/api/publicaciones`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          usuario_id: user.id,
-          titulo: postTitle.trim() || 'Publicación',
-          descripcion: postDescription.trim(),
-          imagen: postImage.trim() || null,
-          estado: postStatus,
-          ubicacion: {
-            tipo: postLocation.tipo,
-            ciudad: postLocation.ciudad,
-            colonia: postLocation.colonia,
-            calle: postLocation.calle,
-            referencias: postLocation.referencias,
-            latitud: postLocation.latitude,
-            longitud: postLocation.longitude,
-          },
-        }),
+        body: formData,
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Error ${response.status} al publicar`);
       setCreateOpen(false);
       setPostTitle('');
       setPostDescription('');
-      setPostImage('');
+      setPostImages([]);
       setPostStatus('En búsqueda');
       setPostLocation(null);
       setPostLocationMode(null);
@@ -374,10 +456,10 @@ export default function DashboardScreen() {
       } as Publicacion];
 
   return (
-    <View style={{ flex: 1, backgroundColor: '#eef9f3' }}>
+    <View style={{ flex: 1, backgroundColor: '#f4f7f5' }}>
       <ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: 24 }}
+        contentContainerStyle={{ paddingTop: 8, paddingBottom: 24 }}
         showsVerticalScrollIndicator={false}
       >
         {loading && (
@@ -409,75 +491,110 @@ export default function DashboardScreen() {
               : status === 'En Adopción'
                 ? { backgroundColor: '#4faed1', color: '#fff' }
                 : { backgroundColor: '#f1a44b', color: '#fff' };
-          const imageUrl = post.imagen
-            ? (post.imagen.startsWith('http') ? post.imagen : `${API_URL}${post.imagen}`)
-            : DOG_IMAGE;
+          const imageUrls = post.imagenes?.length
+            ? post.imagenes
+            : post.imagen
+              ? [post.imagen]
+              : [DOG_IMAGE];
+          const resolvedImageUrls = imageUrls.map((image) =>
+            image.startsWith('http') ? image : `${API_URL}${image}`,
+          );
+          const renderComment = (comment: Comentario) => (
+            <View
+              key={comment.id}
+              style={{ flexDirection: 'row', alignItems: 'flex-start', marginBottom: 10 }}
+            >
+              <Image
+                source={{ uri: getCommentAvatarUrl(comment.foto_perfil) }}
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 17,
+                  backgroundColor: '#e6f1ec',
+                  marginRight: 8,
+                }}
+              />
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <TouchableOpacity
+                    onPress={() => router.push({ pathname: '/(app)/profile', params: { userId: String(comment.usuario_id) } } as any)}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Ver el perfil de ${comment.nombre_usuario || 'Usuario'}`}
+                  >
+                    <Text style={{ color: '#354b42', fontSize: 13, fontWeight: '800' }}>
+                      {comment.nombre_usuario || 'Usuario'}
+                    </Text>
+                  </TouchableOpacity>
+                  {comment.fecha_creacion ? (
+                    <Text style={{ color: '#8a9690', fontSize: 11, marginLeft: 7 }}>
+                      {formatCommentDate(comment.fecha_creacion)}
+                    </Text>
+                  ) : null}
+                </View>
+                <Text style={{ color: '#48564f', fontSize: 13, lineHeight: 18, marginTop: 2 }}>
+                  {comment.descripcion}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    setReplyTargets((prev) => ({ ...prev, [post.id]: comment }));
+                    setCommentDrafts((prev) => {
+                      const body = (prev[post.id] || '').trim().replace(/^@\S+\s*/, '');
+                      return { ...prev, [post.id]: `@${comment.nombre_usuario || 'usuario'} ${body}` };
+                    });
+                  }}
+                  accessibilityRole="button"
+                  style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
+                >
+                  <Text style={{ color: '#71827a', fontSize: 11, fontWeight: '700' }}>Responder</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          );
 
           return (
             <View
               key={post.id}
               style={{
                 backgroundColor: '#fff',
-                borderRadius: 8,
-                marginBottom: 12,
+                marginBottom: 8,
                 overflow: 'hidden',
-                borderWidth: 1,
-                borderColor: '#e4ece7',
                 position: 'relative',
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', padding: 12, paddingBottom: 8 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 12 }}>
                 <View style={{
-                  width: 34,
-                  height: 34,
-                  borderRadius: 17,
+                  width: 42,
+                  height: 42,
+                  borderRadius: 21,
                   backgroundColor: '#d9ecf0',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  marginRight: 8,
+                  marginRight: 9,
                   overflow: 'hidden',
                 }}>
                   <Image
                     source={{ uri: `${API_URL}/profile-images/default_avatar.png` }}
-                    style={{ width: 34, height: 34 }}
+                    style={{ width: 42, height: 42 }}
                   />
                 </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={{ color: '#202020', fontSize: 12, fontWeight: '800' }}>{author}</Text>
+                <View style={{ flex: 1, paddingRight: 8 }}>
                   <TouchableOpacity
-                    style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}
-                    onPress={() => toggleComments(post.id)}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Ver comentarios en ${location}`}
+                    onPress={() => router.push({ pathname: '/(app)/profile', params: { userId: String(post.usuario_id) } } as any)}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Ver el perfil de ${author}`}
                   >
-                    <Ionicons name="location-outline" size={10} color="#777" />
-                    <Text style={{ color: '#777', fontSize: 9, marginLeft: 2 }} numberOfLines={1}>
-                      {location}
-                    </Text>
-                    <Ionicons
-                      name={openComments[post.id] ? 'chevron-up' : 'chevron-down'}
-                      size={11}
-                      color="#777"
-                      style={{ marginLeft: 4 }}
-                    />
+                    <Text style={{ color: '#202020', fontSize: 15, fontWeight: '800' }} numberOfLines={1}>{author}</Text>
                   </TouchableOpacity>
                 </View>
-                <View style={{
-                  position: 'absolute',
-                  top: 9,
-                  right: 8,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  zIndex: 5,
-                }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                   <View style={{
-                    borderRadius: 12,
+                    borderRadius: 13,
                     paddingHorizontal: 9,
-                    paddingVertical: 4,
-                    marginRight: 6,
+                    paddingVertical: 6,
+                    marginRight: 2,
                     ...statusStyle,
                   }}>
-                    <Text style={{ color: statusStyle.color, fontSize: 9, fontWeight: '800' }}>
+                    <Text style={{ color: statusStyle.color, fontSize: 11, fontWeight: '800' }}>
                       {status}
                     </Text>
                   </View>
@@ -485,9 +602,9 @@ export default function DashboardScreen() {
                     accessibilityLabel="Opciones de publicación"
                     onPress={() => setOpenPostMenu(openPostMenu === post.id ? null : post.id)}
                     hitSlop={8}
-                    style={{ padding: 4 }}
+                    style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}
                   >
-                    <Ionicons name="ellipsis-horizontal" size={19} color="#666" />
+                    <Ionicons name="ellipsis-horizontal" size={21} color="#666" />
                   </TouchableOpacity>
                 </View>
               </View>
@@ -525,31 +642,37 @@ export default function DashboardScreen() {
                 </View>
               )}
 
-              <Text style={{ paddingHorizontal: 12, color: '#444', fontSize: 10.5, lineHeight: 14, marginBottom: 8 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: 14, marginBottom: 8 }}>
+                <Ionicons name="location-outline" size={15} color="#777" style={{ marginTop: 2 }} />
+                <Text style={{ flex: 1, color: '#777', fontSize: 12, lineHeight: 18, marginLeft: 5 }}>
+                  {location}
+                </Text>
+              </View>
+
+              <Text style={{ paddingHorizontal: 14, color: '#3f4b46', fontSize: 14, lineHeight: 20, marginBottom: 12 }}>
                 {post.descripcion || post.titulo || 'Sin descripción'}
               </Text>
 
-              <Image
-                source={{ uri: imageUrl }}
-                style={{ width: '100%', height: 245, backgroundColor: '#dfe7e2' }}
-                resizeMode="cover"
+              <PublicationImageGallery
+                images={resolvedImageUrls}
+                accessibilityLabel={`Fotos de ${post.titulo || 'la publicación'}`}
               />
 
-              <View style={{ paddingHorizontal: 12, paddingVertical: 8 }}>
+              <View style={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 9 }}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                   <TouchableOpacity
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
                     onPress={() => toggleLike(post.id)}
                   >
-                    <Ionicons name={isLiked ? 'heart' : 'heart-outline'} size={18} color={isLiked ? '#e84e66' : '#d9507d'} />
-                    <Text style={{ color: '#777', fontSize: 10 }}>{totalLikes}</Text>
+                    <Ionicons name={isLiked ? 'heart' : 'heart-outline'} size={23} color={isLiked ? '#e84e66' : '#d9507d'} />
+                    <Text style={{ color: '#555', fontSize: 13 }}>{totalLikes}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
                     onPress={() => toggleComments(post.id)}
                   >
-                    <Ionicons name="chatbubble-outline" size={15} color="#777" />
-                    <Text style={{ color: '#777', fontSize: 10 }}>
+                    <Ionicons name="chatbubble-outline" size={21} color="#64766f" />
+                    <Text style={{ color: '#64766f', fontSize: 13 }}>
                       {commentCount} {commentCount === 1 ? 'comentario' : 'comentarios'}
                     </Text>
                     <Ionicons
@@ -563,50 +686,51 @@ export default function DashboardScreen() {
                 <View style={{ borderTopWidth: 1, borderTopColor: '#ececec', marginTop: 8, paddingTop: 6 }}>
                   {openComments[post.id] && (
                     <View style={{ marginBottom: 8 }}>
-                      {postComments.length > 0 ? (
-                        postComments.map((comment) => (
-                          <View key={comment.id} style={{
-                            backgroundColor: '#f5f7f6',
-                            borderRadius: 8,
-                            paddingHorizontal: 9,
-                            paddingVertical: 7,
-                            marginBottom: 5,
-                          }}>
-                            <Text style={{ color: '#555', fontSize: 10, fontWeight: '700' }}>
-                              {comment.nombre_usuario || 'Usuario'}
-                            </Text>
-                            <Text style={{ color: '#555', fontSize: 10, marginTop: 1 }}>
-                              {comment.descripcion}
-                            </Text>
-                          </View>
-                        ))
-                      ) : (
-                        <Text style={{ color: '#888', fontSize: 10, marginBottom: 7 }}>
+                      {postComments.length === 0 ? (
+                        <Text style={{ color: '#888', fontSize: 12, marginBottom: 7 }}>
                           Sé el primero en comentar.
                         </Text>
-                      )}
+                      ) : postComments.map(renderComment)}
                     </View>
                   )}
 
+                  {replyTargets[post.id] ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
+                      <Text style={{ flex: 1, color: '#71827a', fontSize: 12 }}>
+                        Respondiendo a @{replyTargets[post.id]?.nombre_usuario || 'Usuario'}
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => {
+                          setReplyTargets((prev) => ({ ...prev, [post.id]: null }));
+                          setCommentDrafts((prev) => ({
+                            ...prev,
+                            [post.id]: (prev[post.id] || '').replace(/^@\S+\s*/, ''),
+                          }));
+                        }}
+                      >
+                        <Text style={{ color: '#4b9d88', fontSize: 12, fontWeight: '700' }}>Cancelar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : null}
                   <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
-                    <View style={{ width: 27, height: 27, borderRadius: 14, backgroundColor: '#bac7bd', marginRight: 7 }}>
+                    <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#bac7bd', marginRight: 8 }}>
                       <Image
                         source={{ uri: `${API_URL}/profile-images/default_avatar.png` }}
-                        style={{ width: 27, height: 27, borderRadius: 14 }}
+                        style={{ width: 32, height: 32, borderRadius: 16 }}
                       />
                     </View>
                     <TextInput
                       value={commentDrafts[post.id] || ''}
                       onChangeText={(text) => setCommentDrafts((prev) => ({ ...prev, [post.id]: text }))}
-                      placeholder="Escribe un comentario..."
+                      placeholder={replyTargets[post.id] ? 'Escribe tu respuesta...' : 'Escribe un comentario...'}
                       placeholderTextColor="#999"
                       style={{
                         flex: 1,
-                        height: 32,
+                        height: 36,
                         borderRadius: 16,
                         backgroundColor: '#f1f1f1',
-                        paddingHorizontal: 10,
-                        fontSize: 10,
+                        paddingHorizontal: 12,
+                        fontSize: 13,
                       }}
                     />
                     <TouchableOpacity
@@ -620,7 +744,7 @@ export default function DashboardScreen() {
                         justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ color: '#fff', fontSize: 10, fontWeight: '700' }}>Enviar</Text>
+                      <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Enviar</Text>
                     </TouchableOpacity>
                   </View>
                 </View>
@@ -678,13 +802,62 @@ export default function DashboardScreen() {
                 marginBottom: 10,
               }}
             />
-            <TextInput
-              value={postImage}
-              onChangeText={setPostImage}
-              placeholder="URL de una imagen (opcional)"
-              autoCapitalize="none"
-              style={{ borderWidth: 1, borderColor: '#ddd', borderRadius: 10, padding: 12, marginBottom: 10 }}
-            />
+            <View style={{ marginBottom: 12 }}>
+              <TouchableOpacity
+                onPress={seleccionarImagenesPublicacion}
+                disabled={creating || postImages.length >= MAX_PUBLICATION_IMAGES}
+                style={{
+                  minHeight: 44,
+                  borderWidth: 1,
+                  borderColor: '#cbd9d1',
+                  borderStyle: 'dashed',
+                  borderRadius: 10,
+                  paddingHorizontal: 12,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: postImages.length >= MAX_PUBLICATION_IMAGES ? 0.6 : 1,
+                }}
+              >
+                <Ionicons name="images-outline" size={19} color="#38554a" />
+                <Text style={{ color: '#38554a', fontWeight: '700', marginLeft: 7 }}>
+                  {postImages.length >= MAX_PUBLICATION_IMAGES ? 'Máximo de 5 fotos' : 'Elegir fotos de la galería'}
+                </Text>
+              </TouchableOpacity>
+              <Text style={{ color: '#718078', fontSize: 11, marginTop: 5 }}>
+                Opcional · {postImages.length}/5 fotos · Máximo 5 MB por foto
+              </Text>
+              {postImages.length > 0 && (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 8 }}>
+                  {postImages.map((image, index) => (
+                    <View key={`${image.uri}-${index}`} style={{ marginRight: 8 }}>
+                      <Image
+                        source={{ uri: image.uri }}
+                        style={{ width: 76, height: 76, borderRadius: 9, backgroundColor: '#e7ede9' }}
+                      />
+                      <TouchableOpacity
+                        onPress={() => setPostImages((current) => current.filter((_, imageIndex) => imageIndex !== index))}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Quitar foto ${index + 1}`}
+                        style={{
+                          position: 'absolute',
+                          top: 3,
+                          right: 3,
+                          width: 24,
+                          height: 24,
+                          borderRadius: 12,
+                          backgroundColor: 'rgba(0,0,0,0.65)',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Ionicons name="close" size={16} color="#fff" />
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </ScrollView>
+              )}
+            </View>
             <Text style={{ color: '#38554a', fontSize: 12, fontWeight: '800', marginBottom: 7 }}>
               Ubicación del aviso
             </Text>

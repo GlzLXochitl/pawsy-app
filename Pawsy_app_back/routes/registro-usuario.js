@@ -1,5 +1,6 @@
 const express = require('express');
 const conexion = require('../db');
+const requireAuth = require('../middleware/require-auth');
 
 const router = express.Router();
 
@@ -30,10 +31,189 @@ router.post('/', (req, res) => {
   );
 });
 
+router.get('/solicitudes-contacto/pendientes', requireAuth, (req, res) => {
+  conexion.query(
+    `SELECT s.id, s.solicitante_id, s.fecha_solicitud,
+            u.nombre_usuario, u.nombre, u.apellidos, u.foto_perfil
+     FROM solicitud_contacto s
+     JOIN usuario u ON u.id = s.solicitante_id
+     WHERE s.destinatario_id = ? AND s.estado = 'pendiente'
+     ORDER BY s.fecha_solicitud DESC, s.id DESC`,
+    [req.authUserId],
+    (error, solicitudes) => {
+      if (error) {
+        console.error('Error al obtener solicitudes de contacto:', error);
+        return res.status(500).json({ error: 'No se pudieron cargar las solicitudes de contacto' });
+      }
+      return res.json(solicitudes);
+    }
+  );
+});
+
+router.post('/solicitudes-contacto/:id/respuesta', requireAuth, (req, res) => {
+  const solicitudId = Number(req.params.id);
+  const decision = req.body?.decision;
+  if (!Number.isInteger(solicitudId) || solicitudId <= 0 ||
+      (decision !== 'aceptar' && decision !== 'rechazar')) {
+    return res.status(400).json({ error: 'La respuesta a la solicitud no es válida' });
+  }
+
+  const estado = decision === 'aceptar' ? 'aceptada' : 'rechazada';
+  conexion.query(
+    `UPDATE solicitud_contacto
+     SET estado = ?, fecha_respuesta = CURRENT_TIMESTAMP
+     WHERE id = ? AND destinatario_id = ? AND estado = 'pendiente'`,
+    [estado, solicitudId, req.authUserId],
+    (error, resultado) => {
+      if (error) {
+        console.error('Error al responder solicitud de contacto:', error);
+        return res.status(500).json({ error: 'No se pudo responder la solicitud de contacto' });
+      }
+      if (resultado.affectedRows === 0) {
+        return res.status(404).json({ error: 'La solicitud ya no está disponible' });
+      }
+      return res.json({ estado });
+    }
+  );
+});
+
+
+router.get('/:id/publico', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+
+  conexion.query(
+    `SELECT id, nombre_usuario, foto_perfil, nombre, apellidos, ciudad, colonia
+     FROM usuario
+     WHERE id = ?`,
+    [id],
+    (err, rows) => {
+      if (err) {
+        console.error('Error en MySQL al obtener el perfil público:', err);
+        return res.status(500).json({ error: 'Error al obtener el perfil público' });
+      }
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'Usuario no encontrado' });
+      }
+      return res.json(rows[0]);
+    }
+  );
+});
+
+router.get('/:id/solicitud-contacto', requireAuth, (req, res) => {
+  const destinatarioId = Number(req.params.id);
+  if (!Number.isInteger(destinatarioId) || destinatarioId <= 0) {
+    return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+
+  conexion.query(
+    `SELECT estado
+     FROM solicitud_contacto
+     WHERE solicitante_id = ? AND destinatario_id = ?`,
+    [req.authUserId, destinatarioId],
+    (error, solicitudes) => {
+      if (error) {
+        console.error('Error al consultar el estado de solicitud de contacto:', error);
+        return res.status(500).json({ error: 'No se pudo consultar la solicitud de contacto' });
+      }
+      return res.json({ estado: solicitudes[0]?.estado || 'ninguna' });
+    }
+  );
+});
+
+router.post('/:id/solicitud-contacto', requireAuth, (req, res) => {
+  const destinatarioId = Number(req.params.id);
+  const solicitanteId = req.authUserId;
+  if (!Number.isInteger(destinatarioId) || destinatarioId <= 0 || destinatarioId === solicitanteId) {
+    return res.status(400).json({ error: 'El destinatario de la solicitud no es válido' });
+  }
+
+  conexion.query('SELECT id FROM usuario WHERE id = ?', [destinatarioId], (errorUsuario, usuarios) => {
+    if (errorUsuario) {
+      console.error('Error al validar destinatario de solicitud de contacto:', errorUsuario);
+      return res.status(500).json({ error: 'No se pudo validar al usuario' });
+    }
+    if (usuarios.length === 0) {
+      return res.status(404).json({ error: 'Usuario no encontrado' });
+    }
+
+    conexion.query(
+      `INSERT INTO solicitud_contacto (solicitante_id, destinatario_id, estado)
+       VALUES (?, ?, 'pendiente')
+       ON DUPLICATE KEY UPDATE
+         fecha_solicitud = IF(estado = 'rechazada', CURRENT_TIMESTAMP, fecha_solicitud),
+         fecha_respuesta = IF(estado = 'rechazada', NULL, fecha_respuesta),
+         estado = IF(estado = 'rechazada', 'pendiente', estado)`,
+      [solicitanteId, destinatarioId],
+      (errorSolicitud) => {
+        if (errorSolicitud) {
+          console.error('Error al crear solicitud de contacto:', errorSolicitud);
+          return res.status(500).json({ error: 'No se pudo enviar la solicitud de contacto' });
+        }
+
+        conexion.query(
+          `SELECT estado
+           FROM solicitud_contacto
+           WHERE solicitante_id = ? AND destinatario_id = ?`,
+          [solicitanteId, destinatarioId],
+          (errorEstado, solicitudes) => {
+            if (errorEstado) {
+              console.error('Error al consultar solicitud de contacto creada:', errorEstado);
+              return res.status(500).json({ error: 'La solicitud se envió, pero no se pudo consultar su estado' });
+            }
+            return res.json({ estado: solicitudes[0].estado });
+          }
+        );
+      }
+    );
+  });
+});
+
+router.get('/:id/contacto', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+
+  conexion.query(
+    `SELECT u.email, u.celular
+     FROM usuario u
+     WHERE u.id = ?
+       AND (
+         u.id = ?
+         OR EXISTS (
+           SELECT 1
+           FROM solicitud_contacto s
+           WHERE s.solicitante_id = ?
+             AND s.destinatario_id = u.id
+             AND s.estado = 'aceptada'
+         )
+       )`,
+    [id, req.authUserId, req.authUserId],
+    (err, rows) => {
+      if (err) {
+        console.error('Error en MySQL al obtener los datos de contacto:', err);
+        return res.status(500).json({ error: 'Error al obtener los datos de contacto' });
+      }
+      if (rows.length === 0) {
+        return res.status(403).json({ error: 'Necesitas una solicitud aceptada para ver estos datos de contacto' });
+      }
+      return res.json(rows[0]);
+    }
+  );
+});
 
 // <<<<<<<< OBTENER PERFIL: GET /api/usuarios/:id
-router.get('/:id', (req, res) => {
-  const { id } = req.params;
+router.get('/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+  if (id !== req.authUserId) {
+    return res.status(403).json({ error: 'Solo puedes consultar tus propios datos' });
+  }
 
   const sql = `
     SELECT id, nombre_usuario, foto_perfil, nombre, apellidos, email, celular, ciudad, colonia, calle
@@ -57,8 +237,14 @@ router.get('/:id', (req, res) => {
 // >>>>>>>> FIN OBTENER PERFIL
 
 // <<<<<<<< ACTUALIZAR PERFIL: PUT /api/usuarios/:id
-router.put('/:id', (req, res) => {
+router.put('/:id', requireAuth, (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+  if (id !== req.authUserId) {
+    return res.status(403).json({ error: 'Solo puedes actualizar tus propios datos' });
+  }
   const cuerpo = req.body || {};
   const columnas = {
     nombre_usuario: 'nombre_usuario',
@@ -143,12 +329,15 @@ router.put('/:id', (req, res) => {
   });
 });
 
-router.put('/:id/contrasena', (req, res) => {
+router.put('/:id/contrasena', requireAuth, (req, res) => {
   const id = Number(req.params.id);
   const { contrasena_actual: contrasenaActual, contrasena_nueva: contrasenaNueva } = req.body || {};
 
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'El id de usuario no es válido' });
+  }
+  if (id !== req.authUserId) {
+    return res.status(403).json({ error: 'Solo puedes cambiar tu propia contraseña' });
   }
   if (typeof contrasenaActual !== 'string' || !contrasenaActual) {
     return res.status(400).json({ error: 'Escribe tu contraseña actual' });

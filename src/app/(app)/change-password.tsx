@@ -14,7 +14,7 @@ import { API_BASE_URL } from '../../config/api';
 import { useAuth } from '../../context/auth-context';
 
 export default function ChangePassword() {
-  const { user } = useAuth();
+  const { user, accessToken } = useAuth();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -33,7 +33,7 @@ export default function ChangePassword() {
       Alert.alert('No coinciden', 'Confirma la nueva contraseña correctamente.');
       return;
     }
-    if (!user?.id) {
+    if (!user?.id || !accessToken) {
       Alert.alert('Sesión no disponible', 'Cierra sesión e inicia nuevamente.');
       return;
     }
@@ -42,7 +42,10 @@ export default function ChangePassword() {
     try {
       const response = await fetch(`${API_BASE_URL}/api/usuarios/${user.id}/contrasena`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
         body: JSON.stringify({
           contrasena_actual: currentPassword,
           contrasena_nueva: newPassword,

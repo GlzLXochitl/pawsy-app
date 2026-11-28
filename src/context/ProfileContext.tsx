@@ -57,7 +57,7 @@ function mapearUsuario(row: any): ProfileData {
 }
 
 export function ProfileProvider({ children }: { children: React.ReactNode }) {
-  const { user } = useAuth();
+  const { user, accessToken } = useAuth();
   const userId = user?.id ? Number(user.id) : null;
 
   const [profile, setProfile] = useState<ProfileData>(EMPTY_PROFILE);
@@ -65,15 +65,18 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const refreshProfile = useCallback(async () => {
-    if (!userId) {
+    if (!userId || !accessToken) {
       setProfile(EMPTY_PROFILE);
+      if (userId) setError('No hay una sesión válida para consultar el perfil.');
       return;
     }
 
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${API_URL}/api/usuarios/${userId}`);
+      const res = await fetch(`${API_URL}/api/usuarios/${userId}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
       if (!res.ok) {
         throw new Error(`Error ${res.status} al cargar el perfil`);
       }
@@ -87,14 +90,14 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [userId]);
+  }, [accessToken, userId]);
 
   useEffect(() => {
-    refreshProfile();
+    void refreshProfile();
   }, [refreshProfile]);
 
   const updateProfile = async (data: Partial<ProfileData>): Promise<boolean> => {
-    if (!userId) {
+    if (!userId || !accessToken) {
       setError('No hay una sesión activa.');
       return false;
     }
@@ -114,7 +117,10 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
 
       const res = await fetch(`${API_URL}/api/usuarios/${userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
         body: JSON.stringify(payload),
       });
 

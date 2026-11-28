@@ -1,8 +1,134 @@
 const express = require('express');
 const router = express.Router();
 const conexion = require('../db');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const multer = require('multer');
 
-// Helper para limpiar cadenas opcionales o URLs de imagen
+const MAX_PUBLICATION_IMAGES = 5;
+const PUBLICATION_IMAGE_SIZE_LIMIT = 5 * 1024 * 1024;
+const publicationImagesDirectory = path.join(__dirname, '..', '..', 'server', 'resources', 'publication-images');
+const imageExtensions = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
+fs.mkdirSync(publicationImagesDirectory, { recursive: true });
+
+const publicationImageUpload = multer({
+  storage: multer.diskStorage({
+    destination: publicationImagesDirectory,
+    filename: (req, file, callback) => {
+      callback(null, `${crypto.randomBytes(16).toString('hex')}${imageExtensions[file.mimetype]}`);
+    },
+  }),
+  limits: {
+    fileSize: PUBLICATION_IMAGE_SIZE_LIMIT,
+    files: MAX_PUBLICATION_IMAGES,
+    fields: 10,
+    parts: MAX_PUBLICATION_IMAGES + 10,
+  },
+  fileFilter: (req, file, callback) => {
+    if (!imageExtensions[file.mimetype]) {
+      const error = new Error('Solo se permiten imágenes JPEG, PNG o WebP');
+      error.code = 'UNSUPPORTED_IMAGE_TYPE';
+      callback(error);
+      return;
+    }
+
+    callback(null, true);
+  },
+});
+
+const subirImagenesPublicacion = (req, res, next) => {
+  publicationImageUpload.array('imagenes', MAX_PUBLICATION_IMAGES)(req, res, (error) => {
+    if (error) {
+      eliminarArchivosSubidos(req.files);
+
+      if (error instanceof multer.MulterError) {
+        const status = error.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        const message = error.code === 'LIMIT_FILE_SIZE'
+          ? 'Cada imagen debe pesar 5 MB o menos'
+          : `No se pudieron subir las imágenes: ${error.message}`;
+        return res.status(status).json({ error: message });
+      }
+
+      if (error.code === 'UNSUPPORTED_IMAGE_TYPE') {
+        return res.status(400).json({ error: error.message });
+      }
+
+      return next(error);
+    }
+
+    return next();
+  });
+};
+
+function eliminarArchivosSubidos(files) {
+  for (const file of files || []) {
+    fs.unlink(file.path, (error) => {
+      if (error && error.code !== 'ENOENT') {
+        console.error('Error al limpiar una imagen de publicación:', error);
+      }
+    });
+  }
+}
+
+function eliminarImagenesDePublicacion(imagePaths) {
+  for (const imagePath of new Set(imagePaths || [])) {
+    if (typeof imagePath !== 'string' || !imagePath.startsWith('/publication-images/')) continue;
+
+    const filename = path.basename(imagePath);
+    if (!filename) continue;
+
+    fs.unlink(path.join(publicationImagesDirectory, filename), (error) => {
+      if (error && error.code !== 'ENOENT') {
+        console.error('Error al eliminar una imagen de publicación:', error);
+      }
+    });
+  }
+}
+
+function agregarImagenesPublicacion(rows, callback) {
+  if (rows.length === 0) {
+    callback(null, rows);
+    return;
+  }
+
+  const publicationIds = rows.map((row) => Number(row.id));
+  const placeholders = publicationIds.map(() => '?').join(', ');
+  conexion.query(
+    `SELECT publicacion_id, imagen
+     FROM publicacion_imagen
+     WHERE publicacion_id IN (${placeholders})
+     ORDER BY orden, id`,
+    publicationIds,
+    (error, imageRows) => {
+      if (error) {
+        callback(error);
+        return;
+      }
+
+      const imagesByPublication = new Map();
+      for (const imageRow of imageRows) {
+        const publicationId = Number(imageRow.publicacion_id);
+        const images = imagesByPublication.get(publicationId) || [];
+        images.push(imageRow.imagen);
+        imagesByPublication.set(publicationId, images);
+      }
+
+      callback(null, rows.map((row) => {
+        const images = imagesByPublication.get(Number(row.id)) || [];
+        if (images.length === 0 && row.imagen) images.push(row.imagen);
+        return { ...row, imagenes: images };
+      }));
+    }
+  );
+}
+
+// Normaliza cadenas opcionales.
 const limpiarTextoOpcional = (valor) => {
   if (typeof valor !== 'string') return null;
   const limpio = valor.trim();
@@ -10,13 +136,24 @@ const limpiarTextoOpcional = (valor) => {
 };
 
 // Ruta para crear una nueva publicación
-router.post('/publicaciones', (req, res) => {
-  const { usuario_id, mascota_id, titulo, descripcion, imagen, estado, ubicacion } = req.body || {};
+router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
+  const { usuario_id, mascota_id, titulo, descripcion, imagen, estado } = req.body || {};
+  let ubicacion = req.body?.ubicacion;
+  if (typeof ubicacion === 'string') {
+    try {
+      ubicacion = JSON.parse(ubicacion);
+    } catch {
+      eliminarArchivosSubidos(req.files);
+      return res.status(400).json({ error: 'La ubicación de la publicación no es válida' });
+    }
+  }
   const usuarioIdFinal = Number(usuario_id);
   const mascotaIdFinal = mascota_id ? Number(mascota_id) : null;
   const tituloFinal = limpiarTextoOpcional(titulo) || 'Publicación';
   const descripcionFinal = typeof descripcion === 'string' ? descripcion.trim() : '';
-  const imagenFinal = limpiarTextoOpcional(imagen);
+  const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+  const imagePaths = uploadedFiles.map((file) => `/publication-images/${file.filename}`);
+  const imagenFinal = imagePaths[0] || limpiarTextoOpcional(imagen);
   const estadoFinal = limpiarTextoOpcional(estado) || 'En búsqueda';
   const latitud = Number(ubicacion?.latitud);
   const longitud = Number(ubicacion?.longitud);
@@ -26,10 +163,12 @@ router.post('/publicaciones', (req, res) => {
   const referencias = limpiarTextoOpcional(ubicacion?.referencias) || 'Ubicación seleccionada en Pawsy';
 
   if (!usuarioIdFinal) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'El usuario de la publicación no es válido' });
   }
 
   if (!['registrada', 'actual', 'personalizada'].includes(ubicacion?.tipo)) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'Selecciona una ubicación para la publicación' });
   }
   if (
@@ -45,16 +184,20 @@ router.post('/publicaciones', (req, res) => {
     longitud < -180 ||
     longitud > 180
   ) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'La ubicación seleccionada no tiene coordenadas válidas' });
   }
   if (!ciudad || ciudad.length > 100 || !colonia || colonia.length > 100 || (calle && calle.length > 100)) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'La dirección seleccionada no es válida' });
   }
   if (referencias.length > 255) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'Las referencias de ubicación son demasiado largas' });
   }
 
   if (!['En Adopción', 'Adoptado', 'En búsqueda', 'Encontrado', 'Cancelado'].includes(estadoFinal)) {
+    eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'El estado de la publicación no es válido' });
   }
 
@@ -75,26 +218,34 @@ router.post('/publicaciones', (req, res) => {
   conexion.query(consulta, values, (error, resultados) => {
     if (error) {
       console.error('Error al crear la publicación:', error);
+      eliminarArchivosSubidos(uploadedFiles);
       return res.status(500).json({
         error: error.sqlMessage || 'Error al crear la publicación en el servidor'
       });
     }
 
     const publicacionId = resultados.insertId;
+    const cancelarPublicacion = (mensaje) => {
+      conexion.query('DELETE FROM publicacion WHERE id = ?', [publicacionId], (errorLimpieza) => {
+        if (errorLimpieza) {
+          console.error('Error al cancelar la publicación incompleta:', errorLimpieza);
+        }
+        eliminarArchivosSubidos(uploadedFiles);
+        return res.status(500).json({ error: mensaje });
+      });
+    };
+
     const guardarUbicacion = `
       INSERT INTO historial_ubicacion
         (publicacion_id, ciudad, colonia, calle, referencias, latitud, longitud)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `;
-    conexion.query(
-      guardarUbicacion,
-      [publicacionId, ciudad, colonia, calle, referencias, latitud, longitud],
-      (errorUbicacion) => {
+
+    const guardarPublicacion = () => {
+      conexion.query(guardarUbicacion, [publicacionId, ciudad, colonia, calle, referencias, latitud, longitud], (errorUbicacion) => {
         if (errorUbicacion) {
           console.error('Error al guardar la ubicación de la publicación:', errorUbicacion);
-          return conexion.query('DELETE FROM publicacion WHERE id = ?', [publicacionId], () => {
-            return res.status(500).json({ error: 'No se pudo guardar la ubicación de la publicación' });
-          });
+          return cancelarPublicacion('No se pudo guardar la ubicación de la publicación');
         }
 
         const mensajeNotificacion = `Tu publicación "${tituloFinal}" se publicó correctamente.`;
@@ -105,21 +256,35 @@ router.post('/publicaciones', (req, res) => {
           (errorNotificacion) => {
             if (errorNotificacion) {
               console.error('Error al guardar la notificación de publicación:', errorNotificacion);
-              return conexion.query('DELETE FROM publicacion WHERE id = ?', [publicacionId], (errorLimpieza) => {
-                if (errorLimpieza) {
-                  console.error('Error al cancelar la publicación incompleta:', errorLimpieza);
-                }
-                return res.status(500).json({ error: 'No se pudo guardar la confirmación de publicación' });
-              });
+              return cancelarPublicacion('No se pudo guardar la confirmación de publicación');
             }
 
             return res.status(201).json({
               mensaje: '¡Publicación creada con éxito!',
               id: publicacionId,
-              imagen: imagenFinal
+              imagen: imagenFinal,
+              imagenes: imagePaths,
             });
           }
         );
+      });
+    };
+
+    if (imagePaths.length === 0) {
+      return guardarPublicacion();
+    }
+
+    const imageValues = imagePaths.map((imagePath, index) => [publicacionId, imagePath, index]);
+    conexion.query(
+      'INSERT INTO publicacion_imagen (publicacion_id, imagen, orden) VALUES ?',
+      [imageValues],
+      (errorImagenes) => {
+        if (errorImagenes) {
+          console.error('Error al guardar las imágenes de la publicación:', errorImagenes);
+          return cancelarPublicacion('No se pudieron guardar las imágenes de la publicación');
+        }
+
+        return guardarPublicacion();
       }
     );
   });
@@ -152,7 +317,13 @@ router.get('/publicaciones', (req, res) => {
       return res.status(500).json({ error: 'Error al obtener las publicaciones' });
     }
 
-    return res.json(resultados);
+    return agregarImagenesPublicacion(resultados, (errorImagenes, publicaciones) => {
+      if (errorImagenes) {
+        console.error('Error al obtener las imágenes de publicaciones:', errorImagenes);
+        return res.status(500).json({ error: 'Error al obtener las publicaciones' });
+      }
+      return res.json(publicaciones);
+    });
   });
 });
 
@@ -208,7 +379,13 @@ router.get('/publicaciones/cercanas', (req, res) => {
       console.error('Error al buscar publicaciones cercanas:', error);
       return res.status(500).json({ error: 'No se pudieron buscar avisos cercanos' });
     }
-    return res.json(resultados);
+    return agregarImagenesPublicacion(resultados, (errorImagenes, publicaciones) => {
+      if (errorImagenes) {
+        console.error('Error al obtener imágenes de avisos cercanos:', errorImagenes);
+        return res.status(500).json({ error: 'No se pudieron buscar avisos cercanos' });
+      }
+      return res.json(publicaciones);
+    });
   });
 });
 
@@ -304,7 +481,7 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
     return res.status(400).json({ error: 'Faltan publicacion_id o usuario_id válidos' });
   }
 
-  if (!descripcion || descripcion.trim() === '') {
+  if (typeof descripcion !== 'string' || descripcion.trim() === '') {
     return res.status(400).json({ error: 'El comentario no puede estar vacío' });
   }
 
@@ -324,16 +501,28 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
       }
 
       const publicacion = publicaciones[0];
-      const responderComentario = (comentarioId) => res.status(201).json({
-        id: comentarioId,
-        usuario_id: usuarioIdFinal,
-        publicacion_id,
-        descripcion: descripcionFinal,
-        imagen: imagenFinal,
-        mensaje: 'Comentario guardado con éxito'
-      });
+      const responderComentario = (comentarioId) => {
+        conexion.query(
+          `SELECT c.id, c.usuario_id, c.publicacion_id, c.descripcion,
+                  c.fecha_creacion, u.nombre_usuario, u.foto_perfil
+           FROM comentarios c
+           JOIN usuario u ON u.id = c.usuario_id
+           WHERE c.id = ?`,
+          [comentarioId],
+          (errorRespuesta, comentarios) => {
+            if (errorRespuesta) {
+              console.error('Error al consultar el comentario guardado:', errorRespuesta);
+              return res.status(500).json({ error: 'El comentario se guardó, pero no se pudo cargar su información' });
+            }
+            return res.status(201).json({
+              ...comentarios[0],
+              mensaje: 'Comentario guardado con éxito'
+            });
+          }
+        );
+      };
 
-      conexion.query(
+      const crearComentario = () => conexion.query(
         'INSERT INTO comentarios (usuario_id, publicacion_id, descripcion, imagen) VALUES (?, ?, ?, ?)',
         [usuarioIdFinal, publicacion_id, descripcionFinal, imagenFinal],
         (errorComentario, resultado) => {
@@ -342,21 +531,77 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
             return res.status(500).json({ error: 'Error al guardar el comentario' });
           }
 
-          if (Number(publicacion.usuario_id) === usuarioIdFinal) {
-            return responderComentario(resultado.insertId);
-          }
-
           const tituloNotificacion = String(publicacion.titulo).slice(0, 90);
           const textoNotificacion = descripcionFinal.slice(0, 125);
-          const mensajeNotificacion = `Nuevo comentario en "${tituloNotificacion}": ${textoNotificacion}`;
+          const notificarDestinatarios = (usuariosMencionados) => {
+            const destinatarios = new Map();
+            if (Number(publicacion.usuario_id) !== usuarioIdFinal) {
+              destinatarios.set(Number(publicacion.usuario_id), `Nuevo comentario en "${tituloNotificacion}": ${textoNotificacion}`);
+            }
+            usuariosMencionados.forEach((usuarioMencionado) => {
+              if (Number(usuarioMencionado.id) !== usuarioIdFinal) {
+                destinatarios.set(
+                  Number(usuarioMencionado.id),
+                  `Te mencionaron en "${tituloNotificacion}": ${textoNotificacion}`,
+                );
+              }
+            });
+
+            const filasNotificacion = Array.from(destinatarios.entries()).map(([destinatarioId, mensaje]) => [
+              destinatarioId,
+              usuarioIdFinal,
+              'comentario_publicacion',
+              publicacion_id,
+              mensaje,
+            ]);
+
+            if (filasNotificacion.length === 0) {
+              return responderComentario(resultado.insertId);
+            }
+
+            conexion.query(
+              `INSERT INTO notificacion
+                (usuario_id, actor_usuario_id, tipo, publicacion_id, mensaje)
+               VALUES ?`,
+              [filasNotificacion],
+              (errorNotificacion) => {
+                if (errorNotificacion) {
+                  console.error('Error al guardar la notificación de comentario:', errorNotificacion);
+                  return conexion.query(
+                    'DELETE FROM comentarios WHERE id = ?',
+                    [resultado.insertId],
+                    (errorLimpieza) => {
+                      if (errorLimpieza) {
+                        console.error('Error al cancelar el comentario incompleto:', errorLimpieza);
+                      }
+                      return res.status(500).json({ error: 'No se pudo guardar la notificación del comentario' });
+                    }
+                  );
+                }
+
+                return responderComentario(resultado.insertId);
+              },
+            );
+          };
+
+          const handlesMencionados = Array.from(
+            new Set(
+              [...descripcionFinal.matchAll(/(?:^|\s|[([{,;.!?])@([^\s@]+)/g)]
+                .map(([, handle]) => handle.replace(/[.,!?;:)\]}]+$/g, '').trim())
+                .filter(Boolean)
+                .map((handle) => handle.toLowerCase()),
+            ),
+          );
+          if (handlesMencionados.length === 0) {
+            return notificarDestinatarios([]);
+          }
+
           conexion.query(
-            `INSERT INTO notificacion
-              (usuario_id, actor_usuario_id, tipo, publicacion_id, mensaje)
-             VALUES (?, ?, 'comentario_publicacion', ?, ?)`,
-            [publicacion.usuario_id, usuarioIdFinal, publicacion_id, mensajeNotificacion],
-            (errorNotificacion) => {
-              if (errorNotificacion) {
-                console.error('Error al guardar la notificación de comentario:', errorNotificacion);
+            'SELECT id, nombre_usuario FROM usuario WHERE LOWER(nombre_usuario) IN (?)',
+            [handlesMencionados],
+            (errorMenciones, usuariosMencionados) => {
+              if (errorMenciones) {
+                console.error('Error al consultar usuarios mencionados:', errorMenciones);
                 return conexion.query(
                   'DELETE FROM comentarios WHERE id = ?',
                   [resultado.insertId],
@@ -364,16 +609,17 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
                     if (errorLimpieza) {
                       console.error('Error al cancelar el comentario incompleto:', errorLimpieza);
                     }
-                    return res.status(500).json({ error: 'No se pudo guardar la notificación del comentario' });
-                  }
+                    return res.status(500).json({ error: 'No se pudieron procesar las menciones del comentario' });
+                  },
                 );
               }
-
-              return responderComentario(resultado.insertId);
-            }
+              return notificarDestinatarios(usuariosMencionados);
+            },
           );
         }
       );
+
+      return crearComentario();
     });
 });
 
@@ -485,7 +731,7 @@ router.get('/publicaciones/:id/comentarios', (req, res) => {
 
   const consulta = `
     SELECT c.id, c.usuario_id, c.descripcion, c.fecha_creacion,
-           u.nombre_usuario
+           u.nombre_usuario, u.foto_perfil
     FROM comentarios c
     JOIN usuario u ON c.usuario_id = u.id
     WHERE c.publicacion_id = ?
@@ -552,17 +798,36 @@ router.delete('/publicaciones/:id', (req, res) => {
   }
 
   conexion.query(
-    'DELETE FROM publicacion WHERE id = ? AND usuario_id = ?',
+    `SELECT p.imagen, pi.imagen AS imagen_galeria
+     FROM publicacion p
+     LEFT JOIN publicacion_imagen pi ON pi.publicacion_id = p.id
+     WHERE p.id = ? AND p.usuario_id = ?`,
     [publicacionId, usuarioId],
-    (error, result) => {
+    (error, rows) => {
       if (error) {
-        console.error('Error al eliminar publicación:', error);
+        console.error('Error al consultar imágenes de publicación:', error);
         return res.status(500).json({ error: 'Error al eliminar la publicación' });
       }
-      if (result.affectedRows === 0) {
+      if (rows.length === 0) {
         return res.status(404).json({ error: 'Publicación no encontrada' });
       }
-      return res.json({ mensaje: 'Publicación eliminada' });
+
+      const imagePaths = rows.flatMap((row) => [row.imagen, row.imagen_galeria]).filter(Boolean);
+      conexion.query(
+        'DELETE FROM publicacion WHERE id = ? AND usuario_id = ?',
+        [publicacionId, usuarioId],
+        (deleteError, result) => {
+          if (deleteError) {
+            console.error('Error al eliminar publicación:', deleteError);
+            return res.status(500).json({ error: 'Error al eliminar la publicación' });
+          }
+          if (result.affectedRows === 0) {
+            return res.status(404).json({ error: 'Publicación no encontrada' });
+          }
+          eliminarImagenesDePublicacion(imagePaths);
+          return res.json({ mensaje: 'Publicación eliminada' });
+        }
+      );
     }
   );
 });
@@ -570,6 +835,7 @@ router.delete('/publicaciones/:id', (req, res) => {
 // Obtener publicaciones de un usuario: GET /api/usuarios/:id/publicaciones
 router.get('/usuarios/:id/publicaciones', (req, res) => {
   const usuarioId = Number(req.params.id);
+  const viewerId = Number(req.query.viewer_id) || 0;
   if (!Number.isInteger(usuarioId) || usuarioId <= 0) {
     return res.status(400).json({ error: 'El id de usuario no es válido' });
   }
@@ -599,13 +865,19 @@ router.get('/usuarios/:id/publicaciones', (req, res) => {
     ORDER BY p.fecha_creacion DESC, p.id DESC
   `;
 
-  conexion.query(sql, [usuarioId, usuarioId], (err, rows) => {
+  conexion.query(sql, [viewerId, usuarioId], (err, rows) => {
     if (err) {
       console.error('Error en MySQL al obtener publicaciones del usuario:', err);
       return res.status(500).json({ error: 'Error en la base de datos al obtener publicaciones' });
     }
 
-    res.json(rows);
+    agregarImagenesPublicacion(rows, (imageError, publications) => {
+      if (imageError) {
+        console.error('Error al obtener imágenes de publicaciones del usuario:', imageError);
+        return res.status(500).json({ error: 'Error al obtener publicaciones del usuario' });
+      }
+      return res.json(publications);
+    });
   });
 });
 

@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -15,13 +15,16 @@ import {
   View,
 } from 'react-native';
 import { API_BASE_URL } from '../../../config/api';
-import { useProfile } from '../../../context/ProfileContext';
+import { useAuth } from '../../../context/auth-context';
+import { ProfileData, useProfile } from '../../../context/ProfileContext';
+import { PublicationImageGallery } from '../../../components/publication-image-gallery';
 
 type UserPublication = {
   id: number;
   titulo: string;
   descripcion?: string | null;
   imagen?: string | null;
+  imagenes?: string[];
   estado: string;
   fecha_creacion: string;
   likes_count?: number;
@@ -36,8 +39,38 @@ type Comment = {
   id: number;
   usuario_id: number;
   nombre_usuario?: string;
+  foto_perfil?: string | null;
   descripcion: string;
+  fecha_creacion?: string;
 };
+
+type ContactRequestStatus = 'ninguna' | 'pendiente' | 'aceptada' | 'rechazada';
+
+type IncomingContactRequest = {
+  id: number;
+  solicitante_id: number;
+  nombre_usuario: string;
+  nombre: string;
+  apellidos?: string | null;
+  foto_perfil?: string | null;
+};
+
+const EMPTY_PROFILE: ProfileData = { nombre: '', usuario: '', ubicacion: '' };
+
+function getCommentAvatarUrl(fotoPerfil?: string | null): string {
+  if (!fotoPerfil) return `${API_BASE_URL}/profile-images/default_avatar.png`;
+  if (fotoPerfil.startsWith('http')) return fotoPerfil;
+  if (fotoPerfil.startsWith('/profile-images/')) return `${API_BASE_URL}${fotoPerfil}`;
+  return `${API_BASE_URL}/profile-images/${encodeURIComponent(fotoPerfil)}`;
+}
+
+function formatCommentDate(value?: string): string {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? ''
+    : date.toLocaleString('es-MX', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
 
 function formatDate(value: string): string {
   const date = new Date(value);
@@ -47,22 +80,195 @@ function formatDate(value: string): string {
 }
 
 export default function Profile() {
-  const { userId, profile, loading: profileLoading, error: profileError, refreshProfile } = useProfile();
+  const {
+    userId,
+    profile: ownProfile,
+    loading: ownProfileLoading,
+    error: ownProfileError,
+    refreshProfile,
+  } = useProfile();
+  const { accessToken } = useAuth();
+  const { userId: requestedUserId } = useLocalSearchParams<{ userId?: string }>();
+  const requestedId = requestedUserId ? Number(requestedUserId) : null;
+  const profileId = requestedId && Number.isInteger(requestedId) && requestedId > 0 ? requestedId : userId;
+  const isOwnProfile = profileId === userId;
   const [publicaciones, setPublicaciones] = useState<UserPublication[]>([]);
+  const [publicProfile, setPublicProfile] = useState<ProfileData | null>(null);
+  const [publicProfileLoading, setPublicProfileLoading] = useState(false);
+  const [publicProfileError, setPublicProfileError] = useState<string | null>(null);
   const [loadingPosts, setLoadingPosts] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [postsError, setPostsError] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
+  const [contactRequestStatus, setContactRequestStatus] = useState<ContactRequestStatus>('ninguna');
+  const [sendingContactRequest, setSendingContactRequest] = useState(false);
+  const [contactRequestError, setContactRequestError] = useState<string | null>(null);
+  const [incomingContactRequests, setIncomingContactRequests] = useState<IncomingContactRequest[]>([]);
+  const [loadingIncomingContactRequests, setLoadingIncomingContactRequests] = useState(false);
+  const [incomingContactRequestsError, setIncomingContactRequestsError] = useState<string | null>(null);
+  const [respondingContactRequestId, setRespondingContactRequestId] = useState<number | null>(null);
   const [likedIds, setLikedIds] = useState<Record<number, boolean>>({});
   const [comments, setComments] = useState<Record<number, Comment[]>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<number, string>>({});
   const [openComments, setOpenComments] = useState<Record<number, boolean>>({});
+  const [replyTargets, setReplyTargets] = useState<Record<number, Comment | null>>({});
   const [commentsCounts, setCommentsCounts] = useState<Record<number, number>>({});
   const [openPostMenu, setOpenPostMenu] = useState<number | null>(null);
+  const profile = isOwnProfile ? ownProfile : publicProfile ?? EMPTY_PROFILE;
+  const profileLoading = isOwnProfile ? ownProfileLoading : publicProfileLoading;
+  const profileError = isOwnProfile ? ownProfileError : publicProfileError;
+
+  const loadPublicProfile = useCallback(async () => {
+    if (isOwnProfile || !profileId) return;
+    setPublicProfileLoading(true);
+    setPublicProfileError(null);
+    setPublicProfile(null);
+    setContactRequestStatus('ninguna');
+    setContactRequestError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/usuarios/${profileId}/publico`);
+      if (!response.ok) throw new Error(`Error ${response.status} al cargar el perfil`);
+      const data = await response.json();
+      if (!accessToken) throw new Error('Inicia sesión nuevamente para ver los datos de contacto.');
+      const authHeaders = { Authorization: `Bearer ${accessToken}` };
+      const statusResponse = await fetch(`${API_BASE_URL}/api/usuarios/${profileId}/solicitud-contacto`, {
+        headers: authHeaders,
+      });
+      if (!statusResponse.ok) {
+        throw new Error(`Error ${statusResponse.status} al consultar la solicitud de contacto`);
+      }
+      const statusResult = await statusResponse.json();
+      const status: ContactRequestStatus = statusResult.estado || 'ninguna';
+      setContactRequestStatus(status);
+
+      let contactData: { email?: string | null; celular?: string | null } = {};
+      if (status === 'aceptada') {
+        const contactResponse = await fetch(`${API_BASE_URL}/api/usuarios/${profileId}/contacto`, {
+          headers: authHeaders,
+        });
+        if (!contactResponse.ok) {
+          throw new Error(`Error ${contactResponse.status} al cargar los datos de contacto`);
+        }
+        contactData = await contactResponse.json();
+      }
+
+      const location = [data.colonia, data.ciudad].filter(Boolean).join(', ') || 'Sin ubicación';
+      setPublicProfile({
+        id: data.id,
+        nombre: data.nombre || '',
+        apellidos: data.apellidos || '',
+        usuario: data.nombre_usuario || '',
+        ubicacion: location,
+        foto_perfil: data.foto_perfil || null,
+        email: contactData.email || '',
+        celular: contactData.celular || null,
+      });
+    } catch (error) {
+      setPublicProfileError(error instanceof Error ? error.message : 'No se pudo cargar el perfil');
+    } finally {
+      setPublicProfileLoading(false);
+    }
+  }, [accessToken, isOwnProfile, profileId]);
+
+  const loadIncomingContactRequests = useCallback(async () => {
+    if (!isOwnProfile) return;
+    if (!accessToken) {
+      setIncomingContactRequestsError('Inicia sesión nuevamente para consultar solicitudes.');
+      return;
+    }
+
+    setLoadingIncomingContactRequests(true);
+    setIncomingContactRequestsError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/usuarios/solicitudes-contacto/pendientes`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || 'No se pudieron cargar las solicitudes de contacto.');
+      }
+      if (!Array.isArray(result)) throw new Error('La lista de solicitudes no es válida.');
+      setIncomingContactRequests(result);
+    } catch (error) {
+      setIncomingContactRequestsError(
+        error instanceof Error ? error.message : 'No se pudieron cargar las solicitudes de contacto.',
+      );
+    } finally {
+      setLoadingIncomingContactRequests(false);
+    }
+  }, [accessToken, isOwnProfile]);
+
+  const requestContactData = async () => {
+    if (!profileId || !accessToken || sendingContactRequest) return;
+    setSendingContactRequest(true);
+    setContactRequestError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/usuarios/${profileId}/solicitud-contacto`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || 'No se pudo enviar la solicitud de contacto.');
+      }
+      const status: ContactRequestStatus = result.estado || 'pendiente';
+      setContactRequestStatus(status);
+      if (status === 'pendiente') {
+        Alert.alert('Solicitud enviada', 'La otra persona podrá aceptar o rechazar tu solicitud.');
+      } else if (status === 'aceptada') {
+        await loadPublicProfile();
+      }
+    } catch (error) {
+      setContactRequestError(
+        error instanceof Error ? error.message : 'No se pudo enviar la solicitud de contacto.',
+      );
+    } finally {
+      setSendingContactRequest(false);
+    }
+  };
+
+  const respondToContactRequest = async (requestId: number, decision: 'aceptar' | 'rechazar') => {
+    if (!accessToken || respondingContactRequestId !== null) return;
+    setRespondingContactRequestId(requestId);
+    setIncomingContactRequestsError(null);
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/usuarios/solicitudes-contacto/${requestId}/respuesta`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({ decision }),
+        },
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || 'No se pudo responder la solicitud de contacto.');
+      }
+      setIncomingContactRequests((current) => current.filter((request) => request.id !== requestId));
+      Alert.alert(
+        decision === 'aceptar' ? 'Solicitud aceptada' : 'Solicitud rechazada',
+        decision === 'aceptar'
+          ? 'Esta persona ya puede ver y copiar tus datos de contacto.'
+          : 'Esta persona no podrá ver tus datos de contacto.',
+      );
+    } catch (error) {
+      setIncomingContactRequestsError(
+        error instanceof Error ? error.message : 'No se pudo responder la solicitud de contacto.',
+      );
+    } finally {
+      setRespondingContactRequestId(null);
+    }
+  };
 
   const loadPublicaciones = useCallback(async () => {
-    if (!userId) {
+    if (!profileId) {
       setPublicaciones([]);
       return;
     }
@@ -70,7 +276,9 @@ export default function Profile() {
     setLoadingPosts(true);
     setPostsError(null);
     try {
-      const response = await fetch(`${API_BASE_URL}/api/usuarios/${userId}/publicaciones`);
+      const response = await fetch(
+        `${API_BASE_URL}/api/usuarios/${profileId}/publicaciones?viewer_id=${userId || 0}`,
+      );
       if (!response.ok) {
         throw new Error(`Error ${response.status} al cargar tus publicaciones`);
       }
@@ -83,16 +291,25 @@ export default function Profile() {
     } finally {
       setLoadingPosts(false);
     }
-  }, [userId]);
+  }, [profileId, userId]);
 
   useFocusEffect(useCallback(() => {
-    refreshProfile();
+    if (isOwnProfile) {
+      void refreshProfile();
+      void loadIncomingContactRequests();
+    } else {
+      void loadPublicProfile();
+    }
     loadPublicaciones();
-  }, [refreshProfile, loadPublicaciones]));
+  }, [isOwnProfile, refreshProfile, loadIncomingContactRequests, loadPublicProfile, loadPublicaciones]));
 
   const refrescar = async () => {
     setRefreshing(true);
-    await Promise.all([refreshProfile(), loadPublicaciones()]);
+    await Promise.all([
+      isOwnProfile ? refreshProfile() : loadPublicProfile(),
+      isOwnProfile ? loadIncomingContactRequests() : Promise.resolve(),
+      loadPublicaciones(),
+    ]);
     setRefreshing(false);
   };
 
@@ -165,8 +382,13 @@ export default function Profile() {
   };
 
   const enviarComentario = async (postId: number) => {
-    const descripcion = (commentDrafts[postId] || '').trim();
-    if (!descripcion || !userId) return;
+    const texto = (commentDrafts[postId] || '').trim();
+    const parentComment = replyTargets[postId];
+    if (!texto || !userId) return;
+    const mention = parentComment ? `@${parentComment.nombre_usuario || 'usuario'}` : '';
+    const descripcion = mention && !texto.toLowerCase().startsWith(mention.toLowerCase())
+      ? `${mention} ${texto}`
+      : texto;
     try {
       const response = await fetch(`${API_BASE_URL}/api/publicaciones/${postId}/comentarios`, {
         method: 'POST',
@@ -177,19 +399,18 @@ export default function Profile() {
       if (!response.ok) {
         throw new Error(result.error || `Error ${response.status}`);
       }
-      const created: Comment = {
-        id: result.id || Date.now(),
-        usuario_id: userId,
-        nombre_usuario: profile.usuario || 'Tú',
-        descripcion,
-      };
-      setComments((previous) => ({ ...previous, [postId]: [...(previous[postId] || []), created] }));
+      const commentsResponse = await fetch(`${API_BASE_URL}/api/publicaciones/${postId}/comentarios`);
+      if (!commentsResponse.ok) throw new Error('El comentario se guardó, pero no se pudo actualizar la lista.');
+      const loadedComments = await commentsResponse.json();
+      const postComments = Array.isArray(loadedComments) ? loadedComments : [];
+      setComments((previous) => ({ ...previous, [postId]: postComments }));
       setCommentsCounts((previous) => ({
         ...previous,
-        [postId]: (previous[postId] ?? comments[postId]?.length ?? 0) + 1,
+        [postId]: postComments.length,
       }));
       setCommentDrafts((previous) => ({ ...previous, [postId]: '' }));
       setOpenComments((previous) => ({ ...previous, [postId]: true }));
+      setReplyTargets((previous) => ({ ...previous, [postId]: null }));
     } catch (commentError) {
       Alert.alert(
         'No se pudo enviar',
@@ -251,6 +472,21 @@ export default function Profile() {
 
   return (
     <View style={{ flex: 1, backgroundColor: '#f1f8f4' }}>
+      {!isOwnProfile ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingTop: 10 }}>
+          <TouchableOpacity
+            onPress={() => router.back()}
+            accessibilityRole="button"
+            accessibilityLabel="Volver"
+            style={{ width: 40, height: 40, alignItems: 'center', justifyContent: 'center' }}
+          >
+            <Ionicons name="arrow-back" size={23} color="#4d9f8b" />
+          </TouchableOpacity>
+          <Text style={{ color: '#354b42', fontSize: 18, fontWeight: '800', marginLeft: 8 }}>
+            Perfil
+          </Text>
+        </View>
+      ) : null}
       <ScrollView
         contentContainerStyle={{ padding: 16, paddingBottom: 32 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refrescar} tintColor="#319d88" />}
@@ -302,26 +538,213 @@ export default function Profile() {
             </>
           )}
 
+          {isOwnProfile ? (
+            <TouchableOpacity
+              onPress={() => router.push('/(app)/profile/edit-profile' as any)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                backgroundColor: '#f1f7f4',
+                borderRadius: 16,
+                paddingVertical: 7,
+                paddingHorizontal: 11,
+                marginTop: 13,
+              }}
+            >
+              <Ionicons name="create-outline" size={15} color="#568f7f" />
+              <Text style={{ color: '#568f7f', fontSize: 12, fontWeight: '600', marginLeft: 5 }}>
+                Editar
+              </Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+
+        {isOwnProfile ? (
+          <View style={{ backgroundColor: '#fff', borderRadius: 16, padding: 14, marginTop: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={{ color: '#354b42', fontSize: 14, fontWeight: '700' }}>
+                Solicitudes de contacto
+              </Text>
+              {incomingContactRequests.length > 0 ? (
+                <View style={{
+                  minWidth: 22,
+                  height: 22,
+                  borderRadius: 11,
+                  backgroundColor: '#eaf5f0',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  paddingHorizontal: 6,
+                }}>
+                  <Text style={{ color: '#319d88', fontSize: 11, fontWeight: '800' }}>
+                    {incomingContactRequests.length}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            {loadingIncomingContactRequests ? (
+              <ActivityIndicator color="#319d88" style={{ marginTop: 12 }} />
+            ) : incomingContactRequestsError ? (
+              <View style={{ marginTop: 9 }}>
+                <Text style={{ color: '#b04a4a', fontSize: 12 }}>
+                  {incomingContactRequestsError}
+                </Text>
+                <TouchableOpacity onPress={() => void loadIncomingContactRequests()} style={{ marginTop: 6 }}>
+                  <Text style={{ color: '#319d88', fontSize: 12, fontWeight: '700' }}>Intentar de nuevo</Text>
+                </TouchableOpacity>
+              </View>
+            ) : incomingContactRequests.length === 0 ? (
+              <Text style={{ color: '#71827a', fontSize: 12, marginTop: 9 }}>
+                No tienes solicitudes pendientes.
+              </Text>
+            ) : (
+              <View style={{ marginTop: 9 }}>
+                {incomingContactRequests.map((request) => {
+                  const requesterName = [request.nombre, request.apellidos].filter(Boolean).join(' ')
+                    || `@${request.nombre_usuario}`;
+                  const isResponding = respondingContactRequestId === request.id;
+
+                  return (
+                    <View
+                      key={request.id}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        paddingVertical: 9,
+                        borderTopWidth: 1,
+                        borderTopColor: '#edf2ef',
+                      }}
+                    >
+                      <Image
+                        source={{ uri: getCommentAvatarUrl(request.foto_perfil) }}
+                        style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: '#e6f1ec' }}
+                      />
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <Text style={{ color: '#354b42', fontSize: 13, fontWeight: '700' }} numberOfLines={1}>
+                          {requesterName}
+                        </Text>
+                        <Text style={{ color: '#71827a', fontSize: 11, marginTop: 2 }} numberOfLines={1}>
+                          @{request.nombre_usuario} solicita tus datos
+                        </Text>
+                        <View style={{ flexDirection: 'row', marginTop: 7 }}>
+                          <TouchableOpacity
+                            onPress={() => void respondToContactRequest(request.id, 'aceptar')}
+                            disabled={respondingContactRequestId !== null}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Aceptar solicitud de ${request.nombre_usuario}`}
+                            style={{
+                              backgroundColor: '#319d88',
+                              borderRadius: 8,
+                              paddingVertical: 6,
+                              paddingHorizontal: 12,
+                              opacity: respondingContactRequestId !== null ? 0.6 : 1,
+                            }}
+                          >
+                            <Text style={{ color: '#fff', fontSize: 11, fontWeight: '800' }}>
+                              {isResponding ? 'Procesando...' : 'Aceptar'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            onPress={() => void respondToContactRequest(request.id, 'rechazar')}
+                            disabled={respondingContactRequestId !== null}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Rechazar solicitud de ${request.nombre_usuario}`}
+                            style={{
+                              backgroundColor: '#f5efed',
+                              borderRadius: 8,
+                              paddingVertical: 6,
+                              paddingHorizontal: 12,
+                              marginLeft: 7,
+                              opacity: respondingContactRequestId !== null ? 0.6 : 1,
+                            }}
+                          >
+                            <Text style={{ color: '#9b5b51', fontSize: 11, fontWeight: '800' }}>Rechazar</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        ) : null}
+
+        {!isOwnProfile && profileId && publicProfile ? (
           <TouchableOpacity
-            onPress={() => router.push('/(app)/profile/edit-profile' as any)}
+            onPress={() => router.push({
+              pathname: '/(app)/chat/[userId]',
+              params: { userId: String(profileId) },
+            } as any)}
+            accessibilityRole="button"
+            accessibilityLabel={`Enviar mensaje privado a ${profile.usuario}`}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              backgroundColor: '#f1f7f4',
-              borderRadius: 16,
-              paddingVertical: 7,
-              paddingHorizontal: 11,
-              marginTop: 13,
+              justifyContent: 'center',
+              backgroundColor: '#4badd1',
+              borderRadius: 14,
+              paddingVertical: 13,
+              marginTop: 12,
             }}
           >
-            <Ionicons name="create-outline" size={15} color="#568f7f" />
-            <Text style={{ color: '#568f7f', fontSize: 12, fontWeight: '600', marginLeft: 5 }}>
-              Editar
+            <Ionicons name="chatbubble-ellipses-outline" size={19} color="#fff" />
+            <Text style={{ color: '#fff', fontSize: 14, fontWeight: '800', marginLeft: 8 }}>
+              Enviar mensaje privado
             </Text>
           </TouchableOpacity>
-        </View>
+        ) : null}
 
-        {(profile.email || profile.celular) && (
+        {!isOwnProfile && profileId && publicProfile && contactRequestStatus !== 'aceptada' ? (
+          <View style={{ marginTop: 10 }}>
+            <TouchableOpacity
+              onPress={() => void requestContactData()}
+              disabled={sendingContactRequest || contactRequestStatus === 'pendiente'}
+              accessibilityRole="button"
+              accessibilityLabel={
+                contactRequestStatus === 'pendiente'
+                  ? 'Solicitud de contacto pendiente'
+                  : 'Solicitar datos de contacto'
+              }
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: contactRequestStatus === 'pendiente' ? '#e9f1ed' : '#319d88',
+                borderRadius: 14,
+                paddingVertical: 12,
+                opacity: sendingContactRequest ? 0.7 : 1,
+              }}
+            >
+              <Ionicons
+                name={contactRequestStatus === 'pendiente' ? 'time-outline' : 'person-add-outline'}
+                size={18}
+                color={contactRequestStatus === 'pendiente' ? '#71827a' : '#fff'}
+              />
+              <Text style={{
+                color: contactRequestStatus === 'pendiente' ? '#71827a' : '#fff',
+                fontSize: 13,
+                fontWeight: '800',
+                marginLeft: 8,
+              }}>
+                {sendingContactRequest
+                  ? 'Enviando solicitud...'
+                  : contactRequestStatus === 'pendiente'
+                    ? 'Solicitud pendiente'
+                    : contactRequestStatus === 'rechazada'
+                      ? 'Solicitar de nuevo'
+                      : 'Solicitar datos de contacto'}
+              </Text>
+            </TouchableOpacity>
+            {contactRequestError ? (
+              <Text style={{ color: '#b04a4a', fontSize: 12, marginTop: 6 }}>
+                {contactRequestError}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {(isOwnProfile || !!publicProfile) && (profile.email || profile.celular) && (
           <View style={{ backgroundColor: '#fff', borderRadius: 16, padding: 14, marginTop: 12 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <TouchableOpacity
@@ -382,7 +805,9 @@ export default function Profile() {
           <View style={{ backgroundColor: '#fff', borderRadius: 14, padding: 20, alignItems: 'center', marginTop: 14 }}>
             <Ionicons name="paw-outline" size={30} color="#8fb5a7" />
             <Text style={{ color: '#61736b', fontSize: 13, textAlign: 'center', marginTop: 8 }}>
-              Aún no tienes publicaciones. Comparte un aviso para ayudar a una mascota.
+              {isOwnProfile
+                ? 'Aún no tienes publicaciones. Comparte un aviso para ayudar a una mascota.'
+                : 'Este usuario aún no tiene publicaciones.'}
             </Text>
           </View>
         ) : (
@@ -396,16 +821,67 @@ export default function Profile() {
             const location = [publicacion.calle, publicacion.colonia, publicacion.ciudad]
               .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
               .join(', ') || profile.ubicacion || 'Sin ubicación';
-            const imageUri = publicacion.imagen
-              ? publicacion.imagen.startsWith('http')
-                ? publicacion.imagen
-                : `${API_BASE_URL}${publicacion.imagen}`
-              : null;
+            const imageUris = publicacion.imagenes?.length
+              ? publicacion.imagenes
+              : publicacion.imagen
+                ? [publicacion.imagen]
+                : [];
             const statusColor = publicacion.estado === 'Encontrado'
               ? '#51b7a3'
               : publicacion.estado === 'En Adopción'
                 ? '#4faed1'
                 : '#f1a44b';
+            const renderComment = (comment: Comment) => (
+              <View
+                key={comment.id}
+                style={{ flexDirection: 'row', alignItems: 'flex-start', marginBottom: 9 }}
+              >
+                <Image
+                  source={{ uri: getCommentAvatarUrl(comment.foto_perfil) }}
+                  style={{
+                    width: 33,
+                    height: 33,
+                    borderRadius: 17,
+                    backgroundColor: '#e6f1ec',
+                    marginRight: 8,
+                  }}
+                />
+                <View style={{ flex: 1 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <TouchableOpacity
+                      onPress={() => router.push({ pathname: '/(app)/profile', params: { userId: String(comment.usuario_id) } } as any)}
+                      accessibilityRole="link"
+                      accessibilityLabel={`Ver el perfil de ${comment.nombre_usuario || 'Usuario'}`}
+                    >
+                      <Text style={{ color: '#354b42', fontSize: 12, fontWeight: '800' }}>
+                        {comment.nombre_usuario || 'Usuario'}
+                      </Text>
+                    </TouchableOpacity>
+                    {comment.fecha_creacion ? (
+                      <Text style={{ color: '#8a9690', fontSize: 10, marginLeft: 7 }}>
+                        {formatCommentDate(comment.fecha_creacion)}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Text style={{ color: '#48564f', fontSize: 12, lineHeight: 17, marginTop: 2 }}>
+                    {comment.descripcion}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setReplyTargets((previous) => ({ ...previous, [publicacion.id]: comment }));
+                      setCommentDrafts((previous) => {
+                        const body = (previous[publicacion.id] || '').trim().replace(/^@\S+\s*/, '');
+                        return { ...previous, [publicacion.id]: `@${comment.nombre_usuario || 'usuario'} ${body}` };
+                      });
+                    }}
+                    accessibilityRole="button"
+                    style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
+                  >
+                    <Text style={{ color: '#71827a', fontSize: 11, fontWeight: '700' }}>Responder</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            );
 
             return (
               <View key={publicacion.id} style={{
@@ -435,51 +911,37 @@ export default function Profile() {
                       <Ionicons name="person" size={19} color="#79a194" />
                     )}
                   </View>
-                  <View style={{ flex: 1, paddingRight: 104 }}>
-                    <Text style={{ color: '#202020', fontSize: 12, fontWeight: '800' }}>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <Text style={{ color: '#202020', fontSize: 14, fontWeight: '800' }}>
                       {nombreCompleto || profile.usuario || 'Usuario de Pawsy'}
                     </Text>
-                    <TouchableOpacity
-                      onPress={() => toggleComments(publicacion.id)}
-                      style={{ flexDirection: 'row', alignItems: 'center', marginTop: 3 }}
-                    >
-                      <Ionicons name="location-outline" size={11} color="#777" />
-                      <Text style={{ color: '#777', fontSize: 10, marginLeft: 2 }} numberOfLines={1}>
-                        {location}
-                      </Text>
-                      <Ionicons
-                        name={openComments[publicacion.id] ? 'chevron-up' : 'chevron-down'}
-                        size={11}
-                        color="#777"
-                        style={{ marginLeft: 3 }}
-                      />
-                    </TouchableOpacity>
                   </View>
-                  <View style={{
-                    position: 'absolute',
-                    top: 10,
-                    right: 10,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    zIndex: 5,
-                  }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                     <View style={{
                       borderRadius: 12,
                       paddingHorizontal: 9,
                       paddingVertical: 4,
+                      marginRight: 2,
                       backgroundColor: statusColor,
                     }}>
-                      <Text style={{ color: '#fff', fontSize: 9, fontWeight: '800' }}>{publicacion.estado}</Text>
+                      <Text style={{ color: '#fff', fontSize: 10, fontWeight: '800' }}>{publicacion.estado}</Text>
                     </View>
                     <TouchableOpacity
                       accessibilityLabel="Opciones de publicación"
                       onPress={() => setOpenPostMenu(openPostMenu === publicacion.id ? null : publicacion.id)}
                       hitSlop={8}
-                      style={{ padding: 4 }}
+                      style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}
                     >
-                      <Ionicons name="ellipsis-horizontal" size={19} color="#666" />
+                      <Ionicons name="ellipsis-horizontal" size={21} color="#666" />
                     </TouchableOpacity>
                   </View>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: 12, marginBottom: 8 }}>
+                  <Ionicons name="location-outline" size={14} color="#777" style={{ marginTop: 2 }} />
+                  <Text style={{ flex: 1, color: '#777', fontSize: 12, lineHeight: 18, marginLeft: 4 }}>
+                    {location}
+                  </Text>
                 </View>
 
                 {openPostMenu === publicacion.id && (
@@ -503,13 +965,15 @@ export default function Profile() {
                       <Ionicons name="share-social-outline" size={16} color="#555" />
                       <Text style={{ color: '#555', fontSize: 11, marginLeft: 8 }}>Compartir</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity
-                      style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 9 }}
-                      onPress={() => eliminarPublicacion(publicacion.id)}
-                    >
-                      <Ionicons name="trash-outline" size={16} color="#c94d4d" />
-                      <Text style={{ color: '#c94d4d', fontSize: 11, marginLeft: 8 }}>Eliminar</Text>
-                    </TouchableOpacity>
+                    {isOwnProfile ? (
+                      <TouchableOpacity
+                        style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 9 }}
+                        onPress={() => eliminarPublicacion(publicacion.id)}
+                      >
+                        <Ionicons name="trash-outline" size={16} color="#c94d4d" />
+                        <Text style={{ color: '#c94d4d', fontSize: 11, marginLeft: 8 }}>Eliminar</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 )}
 
@@ -521,9 +985,12 @@ export default function Profile() {
                     {publicacion.descripcion}
                   </Text>
                 ) : null}
-                {imageUri ? (
-                  <Image source={{ uri: imageUri }} style={{ width: '100%', height: 245, backgroundColor: '#dfe7e2' }} resizeMode="cover" />
-                ) : null}
+                <PublicationImageGallery
+                  images={imageUris.map((imageUri) =>
+                    imageUri.startsWith('http') ? imageUri : `${API_BASE_URL}${imageUri}`,
+                  )}
+                  accessibilityLabel={`Fotos de ${publicacion.titulo}`}
+                />
 
                 <View style={{ paddingHorizontal: 12, paddingVertical: 9 }}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -545,21 +1012,32 @@ export default function Profile() {
 
                   {openComments[publicacion.id] && (
                     <View style={{ borderTopWidth: 1, borderTopColor: '#ececec', marginTop: 8, paddingTop: 8 }}>
-                      {postComments.length ? postComments.map((comment) => (
-                        <View key={comment.id} style={{ backgroundColor: '#f5f7f6', borderRadius: 8, padding: 8, marginBottom: 5 }}>
-                          <Text style={{ color: '#555', fontSize: 10, fontWeight: '700' }}>
-                            {comment.nombre_usuario || 'Usuario'}
-                          </Text>
-                          <Text style={{ color: '#555', fontSize: 10, marginTop: 2 }}>{comment.descripcion}</Text>
-                        </View>
-                      )) : (
+                      {postComments.length ? postComments.map(renderComment) : (
                         <Text style={{ color: '#888', fontSize: 10, marginBottom: 7 }}>Sé el primero en comentar.</Text>
                       )}
+                      {replyTargets[publicacion.id] ? (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
+                          <Text style={{ flex: 1, color: '#71827a', fontSize: 11 }}>
+                            Respondiendo a @{replyTargets[publicacion.id]?.nombre_usuario || 'Usuario'}
+                          </Text>
+                          <TouchableOpacity
+                            onPress={() => {
+                              setReplyTargets((previous) => ({ ...previous, [publicacion.id]: null }));
+                              setCommentDrafts((previous) => ({
+                                ...previous,
+                                [publicacion.id]: (previous[publicacion.id] || '').replace(/^@\S+\s*/, ''),
+                              }));
+                            }}
+                          >
+                            <Text style={{ color: '#4b9d88', fontSize: 11, fontWeight: '700' }}>Cancelar</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : null}
                       <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 3 }}>
                         <TextInput
                           value={commentDrafts[publicacion.id] || ''}
                           onChangeText={(text) => setCommentDrafts((previous) => ({ ...previous, [publicacion.id]: text }))}
-                          placeholder="Escribe un comentario..."
+                          placeholder={replyTargets[publicacion.id] ? 'Escribe tu respuesta...' : 'Escribe un comentario...'}
                           placeholderTextColor="#999"
                           style={{ flex: 1, height: 34, borderRadius: 17, backgroundColor: '#f2f4f3', paddingHorizontal: 12, fontSize: 11, color: '#333' }}
                         />
@@ -584,7 +1062,7 @@ export default function Profile() {
 
         {profileError ? (
           <Text style={{ color: '#b04a4a', fontSize: 12, textAlign: 'center', marginTop: 12 }}>
-            No se pudo actualizar la información del perfil.
+            No se pudo cargar la información del perfil.
           </Text>
         ) : null}
       </ScrollView>

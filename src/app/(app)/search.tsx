@@ -12,12 +12,14 @@ import {
 import { API_BASE_URL } from '../../config/api';
 import { geocodeAddress, getCurrentDeviceLocation, PawsyLocation } from '../../config/location';
 import { MapLocationPicker } from '../../components/map-location-picker';
+import { PublicationImageGallery } from '../../components/publication-image-gallery';
 
 type NearbyPost = {
   id: number;
   titulo: string;
   descripcion?: string | null;
   imagen?: string | null;
+  imagenes?: string[];
   estado: string;
   nombre_usuario?: string;
   nombre?: string;
@@ -290,11 +292,11 @@ export default function SearchScreen() {
           </View>
         ) : (
           posts.map((post) => {
-            const imageUri = post.imagen
-              ? post.imagen.startsWith('http')
-                ? post.imagen
-                : `${API_BASE_URL}${post.imagen}`
-              : null;
+            const imageUris = post.imagenes?.length
+              ? post.imagenes
+              : post.imagen
+                ? [post.imagen]
+                : [];
             const location = [post.calle, post.colonia, post.ciudad]
               .filter((part): part is string => !!part?.trim())
               .join(', ');
@@ -344,9 +346,12 @@ export default function SearchScreen() {
                     {post.descripcion}
                   </Text>
                 ) : null}
-                {imageUri ? (
-                  <Image source={{ uri: imageUri }} style={{ width: '100%', height: 205, backgroundColor: '#e8efeb' }} resizeMode="cover" />
-                ) : null}
+                <PublicationImageGallery
+                  images={imageUris.map((imageUri) =>
+                    imageUri.startsWith('http') ? imageUri : `${API_BASE_URL}${imageUri}`,
+                  )}
+                  accessibilityLabel={`Fotos de ${post.titulo}`}
+                />
               </View>
             );
           })
