@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { ActivityIndicator, Alert, ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, RefreshControl, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { API_BASE_URL } from '../../config/api';
 import { useAuth } from '../../context/auth-context';
 
@@ -46,17 +46,18 @@ export default function NotificationsScreen() {
   const { user } = useAuth();
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadNotifications = useCallback(async () => {
+  const loadNotifications = useCallback(async (showSpinner = true) => {
     if (!user?.id) {
       setError('Inicia sesión nuevamente para ver tus notificaciones.');
-      setLoading(false);
+      if (showSpinner) setLoading(false);
       return;
     }
 
-    setLoading(true);
+    if (showSpinner) setLoading(true);
     setError(null);
     try {
       const response = await fetch(
@@ -70,9 +71,18 @@ export default function NotificationsScreen() {
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'No se pudieron cargar las notificaciones.');
     } finally {
-      setLoading(false);
+      if (showSpinner) setLoading(false);
     }
   }, [user?.id]);
+
+  const refreshNotifications = async () => {
+    setRefreshing(true);
+    try {
+      await loadNotifications(false);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   useFocusEffect(useCallback(() => {
     void loadNotifications();
@@ -139,6 +149,13 @@ export default function NotificationsScreen() {
       <ScrollView
         contentContainerStyle={{ padding: 16, paddingBottom: 28 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void refreshNotifications()}
+            tintColor="#319d88"
+          />
+        }
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 14 }}>
           <Text style={{ flex: 1, color: '#30463d', fontSize: 21, fontWeight: '900' }}>

@@ -6,7 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 const sections = [
   {
     title: 'Datos que proporcionas',
-    body: 'Al registrarte, proporcionas un nombre de usuario, nombre, apellidos, correo electrónico, contraseña, número telefónico y datos de ubicación como ciudad, colonia y calle. Pawsy utilizará estos datos para crear y administrar tu cuenta y para facilitar la comunicación relacionada con publicaciones de mascotas.',
+    body: 'Al registrarte, proporcionas un nombre de usuario, nombre, apellidos, correo electrónico y contraseña. Puedes agregar una ciudad de manera opcional. Al publicar un aviso, Pawsy usa la ubicación actual de tu dispositivo y, cuando el dispositivo no puede obtener la dirección, procesa las coordenadas en la instancia autoalojada de geocodificación configurada por Pawsy para obtener la calle, colonia y ciudad. Las coordenadas también se guardan para calcular avisos cercanos. Las direcciones basadas en OpenStreetMap se atribuyen a © OpenStreetMap contributors.',
   },
   {
     title: 'Uso de la información',
@@ -18,7 +18,7 @@ const sections = [
   },
   {
     title: 'Uso responsable',
-    body: 'Te comprometes a proporcionar información verdadera, mantener segura tu contraseña, respetar a otras personas y no publicar datos personales ajenos, contenido ofensivo, engañoso o que implique acoso. La información de contacto solo debe utilizarse para fines relacionados con la comunidad y el cuidado de las mascotas.',
+    body: 'Te comprometes a proporcionar información verdadera, mantener segura tu contraseña, respetar a otras personas y no publicar datos personales ajenos, contenido ofensivo, engañoso o que implique acoso. La información compartida solo debe utilizarse para fines relacionados con la comunidad y el cuidado de las mascotas.',
   },
   {
     title: 'Contenido y publicaciones',

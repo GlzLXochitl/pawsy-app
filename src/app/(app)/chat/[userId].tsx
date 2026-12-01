@@ -6,7 +6,9 @@ import {
   ActivityIndicator,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
+  RefreshControl,
   ScrollView,
   Text,
   TextInput,
@@ -15,6 +17,12 @@ import {
   type ScrollViewInstance,
 } from 'react-native';
 import { API_BASE_URL } from '../../../config/api';
+import {
+  createSharedLocationMessage,
+  getCurrentDeviceLocation,
+  getSharedLocationMapUrl,
+  parseSharedLocationMessage,
+} from '../../../config/location';
 import { useAuth } from '../../../context/auth-context';
 
 type ChatMessage = {
@@ -58,8 +66,10 @@ export default function PrivateChatScreen() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [loadingMessages, setLoadingMessages] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadingRecipient, setLoadingRecipient] = useState(true);
   const [sending, setSending] = useState(false);
+  const [sharingLocation, setSharingLocation] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<ScrollViewInstance | null>(null);
 
@@ -133,9 +143,17 @@ export default function PrivateChatScreen() {
     return () => clearTimeout(timeout);
   }, [messages]);
 
-  const sendMessage = async () => {
-    const contenido = draft.trim();
-    if (!contenido || sending || !accessToken) return;
+  const refreshChat = async () => {
+    setRefreshing(true);
+    try {
+      await loadMessages();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const sendContent = async (contenido: string): Promise<boolean> => {
+    if (!contenido || sending || !accessToken || !recipient) return false;
 
     setSending(true);
     try {
@@ -150,12 +168,33 @@ export default function PrivateChatScreen() {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'No se pudo enviar el mensaje.');
       setMessages((current) => [...current, result]);
-      setDraft('');
       setError(null);
+      return true;
     } catch (sendError) {
       setError(sendError instanceof Error ? sendError.message : 'No se pudo enviar el mensaje.');
+      return false;
     } finally {
       setSending(false);
+    }
+  };
+
+  const sendMessage = async () => {
+    const contenido = draft.trim();
+    if (!contenido || sending || sharingLocation || !accessToken) return;
+    if (await sendContent(contenido)) setDraft('');
+  };
+
+  const shareCurrentLocation = async () => {
+    if (sending || sharingLocation || !accessToken || !recipient) return;
+
+    setSharingLocation(true);
+    try {
+      const location = await getCurrentDeviceLocation();
+      await sendContent(createSharedLocationMessage(location));
+    } catch (locationError) {
+      setError(locationError instanceof Error ? locationError.message : 'No se pudo obtener la ubicación actual.');
+    } finally {
+      setSharingLocation(false);
     }
   };
 
@@ -219,6 +258,13 @@ export default function PrivateChatScreen() {
         style={{ flex: 1 }}
         contentContainerStyle={{ padding: 14, paddingBottom: 20, flexGrow: 1, justifyContent: 'flex-end' }}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void refreshChat()}
+            tintColor="#319d88"
+          />
+        }
       >
         {loadingMessages ? (
           <ActivityIndicator color="#319d88" style={{ marginVertical: 20 }} />
@@ -231,6 +277,7 @@ export default function PrivateChatScreen() {
           </View>
         ) : messages.map((message) => {
           const ownMessage = message.remitente_id === user?.id;
+          const sharedLocation = parseSharedLocationMessage(message.contenido);
           return (
             <View
               key={message.id}
@@ -247,9 +294,53 @@ export default function PrivateChatScreen() {
                 marginBottom: 9,
               }}
             >
-              <Text style={{ color: ownMessage ? '#fff' : '#354b42', fontSize: 14, lineHeight: 20 }}>
-                {message.contenido}
-              </Text>
+              {sharedLocation ? (
+                <View style={{ minWidth: 180 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <Ionicons name="location" size={16} color={ownMessage ? '#fff' : '#319d88'} />
+                    <Text style={{
+                      color: ownMessage ? '#fff' : '#354b42',
+                      fontSize: 13,
+                      fontWeight: '800',
+                      marginLeft: 5,
+                    }}>
+                      Ubicación actual
+                    </Text>
+                  </View>
+                  <Text style={{
+                    color: ownMessage ? '#fff' : '#61736b',
+                    fontSize: 12,
+                    lineHeight: 17,
+                    marginTop: 4,
+                  }}>
+                    {sharedLocation.label}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      void Linking.openURL(getSharedLocationMapUrl(sharedLocation)).catch((openError: unknown) => {
+                        setError(openError instanceof Error ? openError.message : 'No se pudo abrir el mapa.');
+                      });
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Abrir ubicación en el mapa"
+                    style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}
+                  >
+                    <Ionicons name="map-outline" size={14} color={ownMessage ? '#fff' : '#319d88'} />
+                    <Text style={{
+                      color: ownMessage ? '#fff' : '#319d88',
+                      fontSize: 12,
+                      fontWeight: '800',
+                      marginLeft: 5,
+                    }}>
+                      Abrir en mapa
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <Text style={{ color: ownMessage ? '#fff' : '#354b42', fontSize: 14, lineHeight: 20 }}>
+                  {message.contenido}
+                </Text>
+              )}
               <Text style={{
                 color: ownMessage ? 'rgba(255,255,255,0.78)' : '#8a9991',
                 fontSize: 10,
@@ -264,56 +355,81 @@ export default function PrivateChatScreen() {
       </ScrollView>
 
       <View style={{
-        flexDirection: 'row',
-        alignItems: 'flex-end',
         backgroundColor: '#fff',
         borderTopWidth: 1,
         borderTopColor: '#e2ece6',
         paddingHorizontal: 12,
         paddingVertical: 9,
       }}>
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          placeholder="Escribe un mensaje privado..."
-          placeholderTextColor="#8a9991"
-          multiline
-          maxLength={2000}
-          editable={!sending && !!accessToken && !!recipient}
-          style={{
-            flex: 1,
-            maxHeight: 110,
-            minHeight: 42,
-            backgroundColor: '#f1f6f3',
-            borderRadius: 21,
-            paddingHorizontal: 15,
-            paddingTop: 11,
-            paddingBottom: 10,
-            color: '#354b42',
-            fontSize: 14,
-          }}
-        />
         <TouchableOpacity
-          onPress={() => void sendMessage()}
+          onPress={() => void shareCurrentLocation()}
           accessibilityRole="button"
-          accessibilityLabel="Enviar mensaje"
-          disabled={!draft.trim() || sending || !accessToken || !recipient}
+          accessibilityLabel="Compartir ubicación actual"
+          disabled={sending || sharingLocation || !accessToken || !recipient}
           style={{
-            width: 42,
-            height: 42,
-            borderRadius: 21,
-            backgroundColor: !draft.trim() || sending ? '#a8c9bd' : '#319d88',
+            flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'center',
-            marginLeft: 8,
+            backgroundColor: '#edf7f4',
+            borderRadius: 12,
+            paddingVertical: 9,
+            marginBottom: 8,
+            opacity: sending || sharingLocation || !accessToken || !recipient ? 0.6 : 1,
           }}
         >
-          {sending ? (
-            <ActivityIndicator size="small" color="#fff" />
+          {sharingLocation ? (
+            <ActivityIndicator size="small" color="#319d88" />
           ) : (
-            <Ionicons name="send" size={18} color="#fff" />
+            <Ionicons name="location-outline" size={17} color="#319d88" />
           )}
+          <Text style={{ color: '#319d88', fontSize: 12, fontWeight: '800', marginLeft: 7 }}>
+            {sharingLocation ? 'Compartiendo ubicación...' : 'Compartir ubicación actual'}
+          </Text>
         </TouchableOpacity>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-end' }}>
+          <TextInput
+            value={draft}
+            onChangeText={setDraft}
+            placeholder="Escribe un mensaje privado..."
+            placeholderTextColor="#8a9991"
+            multiline
+            maxLength={2000}
+            editable={!sending && !sharingLocation && !!accessToken && !!recipient}
+            style={{
+              flex: 1,
+              maxHeight: 110,
+              minHeight: 42,
+              backgroundColor: '#f1f6f3',
+              borderRadius: 21,
+              paddingHorizontal: 15,
+              paddingTop: 11,
+              paddingBottom: 10,
+              color: '#354b42',
+              fontSize: 14,
+            }}
+          />
+          <TouchableOpacity
+            onPress={() => void sendMessage()}
+            accessibilityRole="button"
+            accessibilityLabel="Enviar mensaje"
+            disabled={!draft.trim() || sending || sharingLocation || !accessToken || !recipient}
+            style={{
+              width: 42,
+              height: 42,
+              borderRadius: 21,
+              backgroundColor: !draft.trim() || sending || sharingLocation ? '#a8c9bd' : '#319d88',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginLeft: 8,
+            }}
+          >
+            {sending ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <Ionicons name="send" size={18} color="#fff" />
+            )}
+          </TouchableOpacity>
+        </View>
       </View>
       </KeyboardAvoidingView>
     </SafeAreaView>

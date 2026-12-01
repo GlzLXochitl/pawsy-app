@@ -1,9 +1,17 @@
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
-const pool = require('./db'); 
+const conexion = require('./db');
+const { isNominatimConfigured } = require('./location-geocoder');
+const pool = conexion.promise();
 
 const app = express();
+
+if (!isNominatimConfigured()) {
+  console.warn('Geocodificación desactivada: configura NOMINATIM_BASE_URL en Pawsy_app_back/.env.');
+}
 
 // Middlewares
 app.use(cors());
@@ -67,7 +75,7 @@ app.post('/api/publicaciones/:id/comentarios', async (req, res) => {
   if (!descripcion || typeof descripcion !== 'string' || descripcion.trim() === '') {
     return res.status(400).json({ error: 'El comentario no puede estar vacío' });
   }
-  const insertar = () => pool.query(
+  const insertar = () => conexion.query(
     'INSERT INTO comentarios (usuario_id, publicacion_id, descripcion, imagen) VALUES (?, ?, ?, ?)',
     [usuarioId, publicacion_id, descripcion.trim(), imagen || null],
     (error, result) => {

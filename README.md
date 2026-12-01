@@ -56,3 +56,14 @@ Join our community of developers creating universal apps.
 - [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
 # pawsy-app
 # pawsy-app
+
+## Geocodificación de publicaciones web
+
+Expo Location no ofrece geocodificación inversa en web. Para resolver la dirección al publicar y corregir ubicaciones antiguas guardadas como coordenadas, configura `Pawsy_app_back/.env` así:
+
+```env
+NOMINATIM_BASE_URL=https://tu-instancia-autoalojada.example
+NOMINATIM_USER_AGENT=PawsyApp/1.0
+```
+
+`NOMINATIM_BASE_URL` debe apuntar a la URL base de una instancia Nominatim autoalojada compatible, sin `/reverse` al final. Reinicia `Pawsy_app_back` después de configurarla. Las direcciones basadas en OpenStreetMap deben atribuirse a © OpenStreetMap contributors.
