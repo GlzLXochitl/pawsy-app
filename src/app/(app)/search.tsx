@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  RefreshControl,
   ScrollView,
   Text,
   TextInput,
@@ -10,7 +11,7 @@ import {
   View,
 } from 'react-native';
 import { API_BASE_URL } from '../../config/api';
-import { geocodeAddress, getCurrentDeviceLocation, PawsyLocation } from '../../config/location';
+import { getCurrentDeviceLocation, PawsyLocation } from '../../config/location';
 import { MapLocationPicker } from '../../components/map-location-picker';
 import { PublicationImageGallery } from '../../components/publication-image-gallery';
 
@@ -21,6 +22,7 @@ type NearbyPost = {
   imagen?: string | null;
   imagenes?: string[];
   estado: string;
+  foto_perfil?: string | null;
   nombre_usuario?: string;
   nombre?: string;
   apellidos?: string;
@@ -30,6 +32,13 @@ type NearbyPost = {
   distancia_km: number;
 };
 
+function getProfileImageUrl(fotoPerfil?: string | null): string {
+  if (!fotoPerfil) return `${API_BASE_URL}/profile-images/default_avatar.png`;
+  if (fotoPerfil.startsWith('http')) return fotoPerfil;
+  if (fotoPerfil.startsWith('/profile-images/')) return `${API_BASE_URL}${fotoPerfil}`;
+  return `${API_BASE_URL}/profile-images/${encodeURIComponent(fotoPerfil)}`;
+}
+
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : 'No se pudo completar la búsqueda.';
 }
@@ -37,10 +46,10 @@ function getErrorMessage(error: unknown) {
 export default function SearchScreen() {
   const [center, setCenter] = useState<PawsyLocation | null>(null);
   const [radius, setRadius] = useState('10');
-  const [customAddress, setCustomAddress] = useState('');
   const [posts, setPosts] = useState<NearbyPost[]>([]);
   const [loadingLocation, setLoadingLocation] = useState(false);
   const [loadingPosts, setLoadingPosts] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mapOpen, setMapOpen] = useState(false);
 
@@ -95,28 +104,28 @@ export default function SearchScreen() {
       return;
     }
     if (!center) {
-      setError('Usa tu ubicación actual o busca otra ubicación para establecer el punto de búsqueda.');
+      setError('Usa tu ubicación actual o selecciona un punto en el mapa.');
       return;
     }
     await searchNearby(center, radiusKm);
   };
 
-  const handleCustomAddress = async () => {
-    setLoadingLocation(true);
-    setError(null);
+  const refreshSearch = async () => {
+    setRefreshing(true);
     try {
-      const location = await geocodeAddress(customAddress);
-      setCenter(location);
+      if (!center) {
+        await handleCurrentLocation();
+        return;
+      }
+
       const radiusKm = Number(radius.replace(',', '.'));
       if (!Number.isFinite(radiusKm) || radiusKm <= 0 || radiusKm > 500) {
         setError('El radio debe ser mayor que 0 y no superar los 500 km.');
         return;
       }
-      await searchNearby(location, radiusKm);
-    } catch (locationError) {
-      setError(getErrorMessage(locationError));
+      await searchNearby(center, radiusKm);
     } finally {
-      setLoadingLocation(false);
+      setRefreshing(false);
     }
   };
 
@@ -137,6 +146,13 @@ export default function SearchScreen() {
         contentContainerStyle={{ padding: 16, paddingBottom: 28 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void refreshSearch()}
+            tintColor="#319d88"
+          />
+        }
       >
         <View style={{ backgroundColor: '#fff', borderRadius: 15, padding: 14, marginBottom: 14 }}>
           <TouchableOpacity
@@ -171,41 +187,6 @@ export default function SearchScreen() {
           <Text style={{ color: '#52665d', fontSize: 12, fontWeight: '700', marginBottom: 6 }}>
             Buscar alrededor de otra ubicación
           </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
-            <TextInput
-              value={customAddress}
-              onChangeText={setCustomAddress}
-              placeholder="Colonia, ciudad o dirección"
-              placeholderTextColor="#97a49f"
-              autoCorrect={false}
-              style={{
-                flex: 1,
-                height: 43,
-                borderWidth: 1,
-                borderColor: '#dce7e1',
-                borderRadius: 10,
-                paddingHorizontal: 11,
-                color: '#28332f',
-                fontSize: 13,
-                marginRight: 8,
-              }}
-            />
-            <TouchableOpacity
-              onPress={handleCustomAddress}
-              disabled={loadingLocation}
-              accessibilityLabel="Buscar alrededor de esta dirección"
-              style={{
-                width: 43,
-                height: 43,
-                borderRadius: 10,
-                backgroundColor: '#319d88',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              {loadingLocation ? <ActivityIndicator color="#fff" size="small" /> : <Ionicons name="search" size={18} color="#fff" />}
-            </TouchableOpacity>
-          </View>
           <TouchableOpacity
             onPress={() => setMapOpen(true)}
             style={{
@@ -287,7 +268,7 @@ export default function SearchScreen() {
             <Text style={{ color: '#61736b', fontSize: 13, textAlign: 'center', marginTop: 8 }}>
               {center && !error
                 ? `No hay avisos con ubicación precisa dentro de ${radius} km. Prueba ampliar el radio o elegir otro lugar.`
-                : 'Activa tu ubicación o busca otra dirección para ver avisos cercanos.'}
+                : 'Activa tu ubicación o selecciona un punto en el mapa para ver avisos cercanos.'}
             </Text>
           </View>
         ) : (
@@ -297,9 +278,7 @@ export default function SearchScreen() {
               : post.imagen
                 ? [post.imagen]
                 : [];
-            const location = [post.calle, post.colonia, post.ciudad]
-              .filter((part): part is string => !!part?.trim())
-              .join(', ');
+            const location = [post.calle, post.colonia, post.ciudad].filter(Boolean).join(', ');
             const author = [post.nombre, post.apellidos].filter(Boolean).join(' ')
               || (post.nombre_usuario ? `@${post.nombre_usuario}` : 'Usuario de Pawsy');
             const distance = post.distancia_km < 1
@@ -316,6 +295,16 @@ export default function SearchScreen() {
                 marginBottom: 11,
               }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', padding: 12 }}>
+                  <Image
+                    source={{ uri: getProfileImageUrl(post.foto_perfil) }}
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      backgroundColor: '#e6f1ec',
+                      marginRight: 9,
+                    }}
+                  />
                   <View style={{ flex: 1 }}>
                     <Text style={{ color: '#273a32', fontSize: 13, fontWeight: '800' }}>{author}</Text>
                     <Text style={{ color: '#76847d', fontSize: 11, marginTop: 3 }} numberOfLines={1}>

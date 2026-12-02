@@ -1,14 +1,18 @@
 import * as Location from 'expo-location';
+import { Platform } from 'react-native';
 
 export type PawsyLocation = {
   latitude: number;
   longitude: number;
-  ciudad: string;
-  colonia: string;
+  ciudad: string | null;
+  colonia: string | null;
   calle: string | null;
-  referencias: string;
   label: string;
 };
+
+export type SharedChatLocation = Pick<PawsyLocation, 'latitude' | 'longitude' | 'label'>;
+
+const SHARED_LOCATION_PREFIX = '[[PAWSY_LOCATION|';
 
 async function ensureForegroundPermission() {
   const permission = await Location.requestForegroundPermissionsAsync();
@@ -21,31 +25,31 @@ function mapAddress(
   latitude: number,
   longitude: number,
   address?: Location.LocationGeocodedAddress,
-  fallbackAddress?: string,
 ): PawsyLocation {
-  const fallbackParts = (fallbackAddress || '').split(',').map((part) => part.trim()).filter(Boolean);
-  const calle = address?.street || address?.name || fallbackParts[0] || '';
-  const colonia = address?.district || address?.subregion || fallbackParts[1] || address?.city || '';
-  const ciudad = address?.city || address?.region || fallbackParts[fallbackParts.length - 1] || '';
-  const locationName = [calle, colonia, ciudad || address?.region]
+  const ciudad = address?.city || address?.region || null;
+  const colonia = address?.district || address?.subregion || null;
+  const calle = address?.street || null;
+  const label = [calle, colonia, ciudad]
     .filter((part, index, parts) => !!part && parts.indexOf(part) === index)
-    .join(', ');
-  const label = locationName || fallbackAddress || `Ubicación ${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
+    .join(', ') || 'Ubicación actual';
 
   return {
     latitude,
     longitude,
-    ciudad: (ciudad || label).slice(0, 100),
-    colonia: (colonia || ciudad || label).slice(0, 100),
+    ciudad: ciudad ? ciudad.slice(0, 100) : null,
+    colonia: colonia ? colonia.slice(0, 100) : null,
     calle: calle ? calle.slice(0, 100) : null,
-    referencias: (fallbackAddress || label).slice(0, 255),
     label,
   };
 }
 
-async function reverseGeocode(latitude: number, longitude: number, fallbackAddress?: string) {
+async function reverseGeocode(latitude: number, longitude: number) {
+  if (Platform.OS === 'web') {
+    return mapAddress(latitude, longitude);
+  }
+
   const addresses = await Location.reverseGeocodeAsync({ latitude, longitude });
-  return mapAddress(latitude, longitude, addresses[0], fallbackAddress);
+  return mapAddress(latitude, longitude, addresses[0]);
 }
 
 export async function reverseGeocodeCoordinates(latitude: number, longitude: number) {
@@ -61,17 +65,47 @@ export async function getCurrentDeviceLocation() {
   return reverseGeocode(position.coords.latitude, position.coords.longitude);
 }
 
-export async function geocodeAddress(address: string) {
-  const cleanAddress = address.trim();
-  if (!cleanAddress) {
-    throw new Error('Escribe una dirección o lugar para continuar.');
+export function formatPublicationAddress(
+  parts: Array<string | null | undefined>,
+  fallback = 'Ubicación no disponible',
+): string {
+  const values = parts
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .map((part) => part.trim());
+
+  if (values.some((value) => /^(?:ubicaci[oó]n\s*)?-?\d{1,2}(?:\.\d+)?\s*,\s*-?\d{1,3}(?:\.\d+)?$/i.test(value))) {
+    return fallback;
   }
 
-  await ensureForegroundPermission();
-  const results = await Location.geocodeAsync(cleanAddress);
-  if (results.length === 0) {
-    throw new Error('No encontramos ese lugar. Revisa la dirección e inténtalo de nuevo.');
+  return [...new Set(values)].join(', ') || fallback;
+}
+
+export function createSharedLocationMessage(location: SharedChatLocation): string {
+  return `${SHARED_LOCATION_PREFIX}${location.latitude}|${location.longitude}|${encodeURIComponent(location.label)}]]`;
+}
+
+export function parseSharedLocationMessage(content: string): SharedChatLocation | null {
+  const match = content.match(/^\[\[PAWSY_LOCATION\|(-?\d+(?:\.\d+)?)\|(-?\d+(?:\.\d+)?)\|([^\]]*)\]\]$/);
+  if (!match) return null;
+
+  const latitude = Number(match[1]);
+  const longitude = Number(match[2]);
+  if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+      !Number.isFinite(longitude) || Math.abs(longitude) > 180) {
+    return null;
   }
-  const { latitude, longitude } = results[0];
-  return reverseGeocode(latitude, longitude, cleanAddress);
+
+  try {
+    return {
+      latitude,
+      longitude,
+      label: decodeURIComponent(match[3]) || 'Ubicación actual',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getSharedLocationMapUrl(location: SharedChatLocation): string {
+  return `https://www.google.com/maps/search/?api=1&query=${location.latitude},${location.longitude}`;
 }

@@ -5,7 +5,7 @@ import { ScrollView, Text, TouchableOpacity, View } from 'react-native';
 const sections = [
   {
     title: 'Información que utilizamos',
-    body: 'Pawsy utiliza los datos que proporcionas al crear y editar tu cuenta, como nombre, usuario, correo, teléfono y ubicación. También almacena el contenido de tus avisos, fotografías, comentarios y reacciones. Si autorizas el acceso a la ubicación del dispositivo, se usa para calcular avisos cercanos; al publicar, se guardan las coordenadas del lugar que elegiste.',
+    body: 'Pawsy utiliza los datos que proporcionas al crear y editar tu cuenta, como nombre, usuario, correo y, opcionalmente, ciudad. También almacena el contenido de tus avisos, fotografías, comentarios y reacciones. Al publicar, si autorizas el acceso a la ubicación del dispositivo, las coordenadas se guardan para calcular cercanía. Cuando el dispositivo no puede obtener una dirección, las coordenadas se procesan en la instancia autoalojada de geocodificación configurada por Pawsy para obtener la calle, colonia y ciudad que se muestran en el aviso.',
   },
   {
     title: 'Para qué se utiliza',
@@ -13,7 +13,7 @@ const sections = [
   },
   {
     title: 'Información visible en la comunidad',
-    body: 'Tu nombre o usuario, la dirección asociada y el contenido de tus publicaciones pueden mostrarse a otras personas dentro de Pawsy. Las coordenadas de la búsqueda actual solo se envían para calcular distancias; no se guardan en tu perfil. Comparte únicamente la información que consideres necesaria. Si eliges compartir un aviso desde tu dispositivo, la aplicación seleccionada aplicará sus propias políticas.',
+    body: 'Tu nombre o usuario, la ciudad opcional de tu perfil y el contenido de tus publicaciones pueden mostrarse a otras personas dentro de Pawsy. Cada aviso muestra calle, colonia y ciudad, sin número. Las coordenadas se procesan en la instancia autoalojada de geocodificación configurada por Pawsy y se conservan para calcular cercanía; no se incluyen en la información pública ni en el texto para compartir. Las direcciones basadas en OpenStreetMap se atribuyen a © OpenStreetMap contributors. Las coordenadas de la búsqueda actual no se guardan en tu perfil. Si eliges compartir un aviso desde tu dispositivo, la aplicación seleccionada aplicará sus propias políticas.',
   },
   {
     title: 'Control de tus datos',

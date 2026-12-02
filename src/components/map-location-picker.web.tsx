@@ -28,7 +28,7 @@ export function MapLocationPicker({ visible, onClose }: Props) {
             </TouchableOpacity>
           </View>
           <Text style={{ color: '#65756d', fontSize: 14, lineHeight: 20, marginBottom: 18 }}>
-            El mapa está disponible en la app móvil. En la web, cierra este aviso y elige otra opción de ubicación.
+            El mapa está disponible en la app móvil. En la web, cierra este aviso y usa la ubicación actual de tu dispositivo.
           </Text>
           <TouchableOpacity
             onPress={onClose}

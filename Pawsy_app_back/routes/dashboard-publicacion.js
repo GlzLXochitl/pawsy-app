@@ -5,6 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
+const {
+  getCoordinates,
+  isNominatimConfigured,
+  isCoordinateAddress,
+  reverseGeocodeCoordinates,
+} = require('../location-geocoder');
 
 const MAX_PUBLICATION_IMAGES = 5;
 const PUBLICATION_IMAGE_SIZE_LIMIT = 5 * 1024 * 1024;
@@ -135,8 +141,92 @@ const limpiarTextoOpcional = (valor) => {
   return limpio.length > 0 ? limpio : null;
 };
 
+function resolverDireccionesAntiguas(publicaciones, callback) {
+  const resolver = async () => {
+    const resultados = [];
+    for (const publicacion of publicaciones) {
+      const tieneCoordenadasComoDireccion = isCoordinateAddress([
+        publicacion.calle,
+        publicacion.colonia,
+        publicacion.ciudad,
+      ]);
+      const {
+        ubicacion_historial_id: historialId,
+        ubicacion_latitud: latitud,
+        ubicacion_longitud: longitud,
+        ...datosPublicacion
+      } = publicacion;
+
+      if (!tieneCoordenadasComoDireccion) {
+        resultados.push(datosPublicacion);
+        continue;
+      }
+
+      const coordenadas = getCoordinates({
+        ...publicacion,
+        ubicacion_latitud: latitud,
+        ubicacion_longitud: longitud,
+      });
+      if (!coordenadas || !historialId) {
+        resultados.push({
+          ...datosPublicacion,
+          ciudad: null,
+          colonia: null,
+          calle: null,
+          ubicacion_error: true,
+        });
+        continue;
+      }
+
+      if (!isNominatimConfigured()) {
+        resultados.push({
+          ...datosPublicacion,
+          ciudad: null,
+          colonia: null,
+          calle: null,
+          ubicacion_error: true,
+        });
+        continue;
+      }
+
+      let direccion;
+      try {
+        direccion = await reverseGeocodeCoordinates(coordenadas.latitude, coordenadas.longitude);
+      } catch (error) {
+        console.error('Error al resolver una dirección guardada como coordenadas:', error);
+        resultados.push({
+          ...datosPublicacion,
+          ciudad: null,
+          colonia: null,
+          calle: null,
+          ubicacion_error: true,
+        });
+        continue;
+      }
+
+      await new Promise((resolve, reject) => {
+        conexion.query(
+          `UPDATE historial_ubicacion
+           SET ciudad = ?, colonia = ?, calle = ?, fecha_actualizacion = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+          [direccion.ciudad, direccion.colonia, direccion.calle, historialId],
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+      resultados.push({ ...datosPublicacion, ...direccion });
+    }
+
+    return resultados;
+  };
+
+  resolver().then(
+    (resultados) => callback(null, resultados),
+    callback,
+  );
+}
+
 // Ruta para crear una nueva publicación
-router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
+router.post('/publicaciones', subirImagenesPublicacion, async (req, res) => {
   const { usuario_id, mascota_id, titulo, descripcion, imagen, estado } = req.body || {};
   let ubicacion = req.body?.ubicacion;
   if (typeof ubicacion === 'string') {
@@ -157,19 +247,18 @@ router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
   const estadoFinal = limpiarTextoOpcional(estado) || 'En búsqueda';
   const latitud = Number(ubicacion?.latitud);
   const longitud = Number(ubicacion?.longitud);
-  const ciudad = limpiarTextoOpcional(ubicacion?.ciudad);
-  const colonia = limpiarTextoOpcional(ubicacion?.colonia);
-  const calle = limpiarTextoOpcional(ubicacion?.calle);
-  const referencias = limpiarTextoOpcional(ubicacion?.referencias) || 'Ubicación seleccionada en Pawsy';
+  let ciudad = limpiarTextoOpcional(ubicacion?.ciudad);
+  let colonia = limpiarTextoOpcional(ubicacion?.colonia);
+  let calle = limpiarTextoOpcional(ubicacion?.calle);
 
   if (!usuarioIdFinal) {
     eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'El usuario de la publicación no es válido' });
   }
 
-  if (!['registrada', 'actual', 'personalizada'].includes(ubicacion?.tipo)) {
+  if (!['actual', 'mapa'].includes(ubicacion?.tipo)) {
     eliminarArchivosSubidos(uploadedFiles);
-    return res.status(400).json({ error: 'Selecciona una ubicación para la publicación' });
+    return res.status(400).json({ error: 'La publicación debe usar la ubicación actual o un punto seleccionado en el mapa' });
   }
   if (
     !ubicacion ||
@@ -187,13 +276,34 @@ router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
     eliminarArchivosSubidos(uploadedFiles);
     return res.status(400).json({ error: 'La ubicación seleccionada no tiene coordenadas válidas' });
   }
-  if (!ciudad || ciudad.length > 100 || !colonia || colonia.length > 100 || (calle && calle.length > 100)) {
-    eliminarArchivosSubidos(uploadedFiles);
-    return res.status(400).json({ error: 'La dirección seleccionada no es válida' });
+  if (!ciudad || !calle || isCoordinateAddress([ciudad, colonia, calle])) {
+    if (isNominatimConfigured()) {
+      try {
+        const direccion = await reverseGeocodeCoordinates(latitud, longitud);
+        ciudad = direccion.ciudad;
+        colonia = direccion.colonia;
+        calle = direccion.calle;
+      } catch (error) {
+        console.error('Error al obtener la dirección para una nueva publicación:', error);
+        eliminarArchivosSubidos(uploadedFiles);
+        return res.status(502).json({
+          error: 'No se pudo convertir la ubicación en una dirección. Verifica la geocodificación del servidor.',
+        });
+      }
+    }
   }
-  if (referencias.length > 255) {
+  if (isCoordinateAddress([ciudad, colonia, calle])) {
+    if (isCoordinateAddress([ciudad])) ciudad = null;
+    if (isCoordinateAddress([colonia])) colonia = null;
+    if (isCoordinateAddress([calle])) calle = null;
+  }
+  if (
+    (ciudad && ciudad.length > 100) ||
+    (colonia && colonia.length > 100) ||
+    (calle && calle.length > 100)
+  ) {
     eliminarArchivosSubidos(uploadedFiles);
-    return res.status(400).json({ error: 'Las referencias de ubicación son demasiado largas' });
+    return res.status(400).json({ error: 'La dirección o referencia no puede superar 100 caracteres' });
   }
 
   if (!['En Adopción', 'Adoptado', 'En búsqueda', 'Encontrado', 'Cancelado'].includes(estadoFinal)) {
@@ -237,12 +347,12 @@ router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
 
     const guardarUbicacion = `
       INSERT INTO historial_ubicacion
-        (publicacion_id, ciudad, colonia, calle, referencias, latitud, longitud)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+        (publicacion_id, ciudad, colonia, calle, latitud, longitud)
+      VALUES (?, ?, ?, ?, ?, ?)
     `;
 
     const guardarPublicacion = () => {
-      conexion.query(guardarUbicacion, [publicacionId, ciudad, colonia, calle, referencias, latitud, longitud], (errorUbicacion) => {
+      conexion.query(guardarUbicacion, [publicacionId, ciudad, colonia, calle, latitud, longitud], (errorUbicacion) => {
         if (errorUbicacion) {
           console.error('Error al guardar la ubicación de la publicación:', errorUbicacion);
           return cancelarPublicacion('No se pudo guardar la ubicación de la publicación');
@@ -293,10 +403,13 @@ router.post('/publicaciones', subirImagenesPublicacion, (req, res) => {
 // Ruta para obtener todas las publicaciones con el nombre de usuario (JOIN)
 router.get('/publicaciones', (req, res) => {
   const consulta = `
-    SELECT p.*, u.nombre_usuario, u.nombre, u.apellidos,
-      COALESCE(h.ciudad, u.ciudad) AS ciudad,
-      COALESCE(h.colonia, u.colonia) AS colonia,
-      COALESCE(h.calle, u.calle) AS calle,
+    SELECT p.*, u.nombre_usuario, u.nombre, u.apellidos, u.foto_perfil,
+      h.id AS ubicacion_historial_id,
+      h.latitud AS ubicacion_latitud,
+      h.longitud AS ubicacion_longitud,
+      h.ciudad AS ciudad,
+      h.colonia AS colonia,
+      h.calle AS calle,
       (SELECT COUNT(*) FROM publicacion_likes pl WHERE pl.publicacion_id = p.id) AS likes_count,
       (SELECT COUNT(*) FROM comentarios c WHERE c.publicacion_id = p.id) AS comentarios_count
     FROM publicacion p
@@ -317,12 +430,18 @@ router.get('/publicaciones', (req, res) => {
       return res.status(500).json({ error: 'Error al obtener las publicaciones' });
     }
 
-    return agregarImagenesPublicacion(resultados, (errorImagenes, publicaciones) => {
-      if (errorImagenes) {
-        console.error('Error al obtener las imágenes de publicaciones:', errorImagenes);
+    return resolverDireccionesAntiguas(resultados, (errorUbicaciones, publicacionesConUbicacion) => {
+      if (errorUbicaciones) {
+        console.error('Error al actualizar una dirección de publicación:', errorUbicaciones);
         return res.status(500).json({ error: 'Error al obtener las publicaciones' });
       }
-      return res.json(publicaciones);
+      return agregarImagenesPublicacion(publicacionesConUbicacion, (errorImagenes, publicaciones) => {
+        if (errorImagenes) {
+          console.error('Error al obtener las imágenes de publicaciones:', errorImagenes);
+          return res.status(500).json({ error: 'Error al obtener las publicaciones' });
+        }
+        return res.json(publicaciones);
+      });
     });
   });
 });
@@ -347,10 +466,13 @@ router.get('/publicaciones/cercanas', (req, res) => {
   }
 
   const consulta = `
-    SELECT p.*, u.nombre_usuario, u.nombre, u.apellidos,
-      COALESCE(h.ciudad, u.ciudad) AS ciudad,
-      COALESCE(h.colonia, u.colonia) AS colonia,
-      COALESCE(h.calle, u.calle) AS calle,
+    SELECT p.*, u.nombre_usuario, u.nombre, u.apellidos, u.foto_perfil,
+      h.id AS ubicacion_historial_id,
+      h.latitud AS ubicacion_latitud,
+      h.longitud AS ubicacion_longitud,
+      h.ciudad AS ciudad,
+      h.colonia AS colonia,
+      h.calle AS calle,
       (6371 * ACOS(LEAST(1, GREATEST(-1,
         SIN(RADIANS(?)) * SIN(RADIANS(h.latitud)) +
         COS(RADIANS(?)) * COS(RADIANS(h.latitud)) *
@@ -379,12 +501,18 @@ router.get('/publicaciones/cercanas', (req, res) => {
       console.error('Error al buscar publicaciones cercanas:', error);
       return res.status(500).json({ error: 'No se pudieron buscar avisos cercanos' });
     }
-    return agregarImagenesPublicacion(resultados, (errorImagenes, publicaciones) => {
-      if (errorImagenes) {
-        console.error('Error al obtener imágenes de avisos cercanos:', errorImagenes);
+    return resolverDireccionesAntiguas(resultados, (errorUbicaciones, publicacionesConUbicacion) => {
+      if (errorUbicaciones) {
+        console.error('Error al actualizar una dirección de aviso cercano:', errorUbicaciones);
         return res.status(500).json({ error: 'No se pudieron buscar avisos cercanos' });
       }
-      return res.json(publicaciones);
+      return agregarImagenesPublicacion(publicacionesConUbicacion, (errorImagenes, publicaciones) => {
+        if (errorImagenes) {
+          console.error('Error al obtener imágenes de avisos cercanos:', errorImagenes);
+          return res.status(500).json({ error: 'No se pudieron buscar avisos cercanos' });
+        }
+        return res.json(publicaciones);
+      });
     });
   });
 });
@@ -588,8 +716,7 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
             new Set(
               [...descripcionFinal.matchAll(/(?:^|\s|[([{,;.!?])@([^\s@]+)/g)]
                 .map(([, handle]) => handle.replace(/[.,!?;:)\]}]+$/g, '').trim())
-                .filter(Boolean)
-                .map((handle) => handle.toLowerCase()),
+                .filter(Boolean),
             ),
           );
           if (handlesMencionados.length === 0) {
@@ -597,7 +724,7 @@ router.post('/publicaciones/:id/comentarios', (req, res) => {
           }
 
           conexion.query(
-            'SELECT id, nombre_usuario FROM usuario WHERE LOWER(nombre_usuario) IN (?)',
+            'SELECT id, nombre_usuario FROM usuario WHERE nombre_usuario IN (?)',
             [handlesMencionados],
             (errorMenciones, usuariosMencionados) => {
               if (errorMenciones) {
@@ -842,10 +969,14 @@ router.get('/usuarios/:id/publicaciones', (req, res) => {
 
   const sql = `
     SELECT p.id, p.usuario_id, p.mascota_id, p.titulo, p.descripcion, p.imagen,
+           u.foto_perfil,
            p.estado, p.fecha_creacion, p.fecha_actualizacion,
-           COALESCE(h.ciudad, u.ciudad) AS ciudad,
-           COALESCE(h.colonia, u.colonia) AS colonia,
-           COALESCE(h.calle, u.calle) AS calle,
+           h.id AS ubicacion_historial_id,
+           h.latitud AS ubicacion_latitud,
+           h.longitud AS ubicacion_longitud,
+           h.ciudad AS ciudad,
+           h.colonia AS colonia,
+           h.calle AS calle,
            (SELECT COUNT(*) FROM publicacion_likes pl WHERE pl.publicacion_id = p.id) AS likes_count,
            EXISTS (
              SELECT 1 FROM publicacion_likes pl
@@ -871,12 +1002,18 @@ router.get('/usuarios/:id/publicaciones', (req, res) => {
       return res.status(500).json({ error: 'Error en la base de datos al obtener publicaciones' });
     }
 
-    agregarImagenesPublicacion(rows, (imageError, publications) => {
-      if (imageError) {
-        console.error('Error al obtener imágenes de publicaciones del usuario:', imageError);
+    resolverDireccionesAntiguas(rows, (locationError, publicationsWithLocation) => {
+      if (locationError) {
+        console.error('Error al actualizar una dirección de publicación del usuario:', locationError);
         return res.status(500).json({ error: 'Error al obtener publicaciones del usuario' });
       }
-      return res.json(publications);
+      agregarImagenesPublicacion(publicationsWithLocation, (imageError, publications) => {
+        if (imageError) {
+          console.error('Error al obtener imágenes de publicaciones del usuario:', imageError);
+          return res.status(500).json({ error: 'Error al obtener publicaciones del usuario' });
+        }
+        return res.json(publications);
+      });
     });
   });
 });

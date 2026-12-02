@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { API_BASE_URL } from '../../../config/api';
+import { parseSharedLocationMessage } from '../../../config/location';
 import { useAuth } from '../../../context/auth-context';
 
 type Conversation = {
@@ -83,9 +84,12 @@ export default function ChatsScreen() {
   const renderConversation = ({ item }: { item: Conversation }) => {
     const unreadCount = Number(item.mensajes_no_leidos) || 0;
     const fullName = [item.nombre, item.apellidos].filter(Boolean).join(' ');
-    const preview = item.remitente_id === user?.id
-      ? `Tú: ${item.ultimo_mensaje}`
+    const lastMessage = parseSharedLocationMessage(item.ultimo_mensaje)
+      ? '📍 Ubicación compartida'
       : item.ultimo_mensaje;
+    const preview = item.remitente_id === user?.id
+      ? `Tú: ${lastMessage}`
+      : lastMessage;
 
     return (
       <TouchableOpacity

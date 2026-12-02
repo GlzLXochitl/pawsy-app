@@ -17,6 +17,7 @@ import {
 import { shared } from '../../../styles/shared';
 import { styles } from '../../../styles/user-form';
 import { API_BASE_URL } from '../../config/api';
+import { getPasswordGuidelines } from '../../utils/password-guidelines';
 
 export default function UserForm() {
   const [fontsLoaded] = useFonts({ Fredoka_700Bold });
@@ -28,14 +29,11 @@ export default function UserForm() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const [celular, setCelular] = useState('');
   const [ciudad, setCiudad] = useState('');
-  const [colonia, setColonia] = useState('');
-  const [calle, setCalle] = useState('');
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [registrationComplete, setRegistrationComplete] = useState(false);
-  const [visibleInfo, setVisibleInfo] = useState<'contact' | 'location' | 'account' | null>(null);
+  const [visibleInfo, setVisibleInfo] = useState<'location' | 'account' | null>(null);
   const [acceptedAgreement, setAcceptedAgreement] = useState(false);
   const [successOpacity] = useState(() => new Animated.Value(0));
   const [successScale] = useState(() => new Animated.Value(0.5));
@@ -72,11 +70,7 @@ export default function UserForm() {
 
   if (!fontsLoaded) return null;
 
-  const passwordGuidelines = [
-    { label: 'Al menos 8 caracteres', met: password.length >= 8 },
-    { label: 'Incluye una mayúscula y una minúscula', met: /[A-Z]/.test(password) && /[a-z]/.test(password) },
-    { label: 'Incluye un número', met: /\d/.test(password) },
-  ];
+  const passwordGuidelines = getPasswordGuidelines(password);
   const passwordsMatch = confirmPassword.length > 0 && password === confirmPassword;
 
   const handleRegister = async () => {
@@ -86,10 +80,7 @@ export default function UserForm() {
       !apellidos.trim() ||
       !email.trim() ||
       !password ||
-      !confirmPassword ||
-      !celular.trim() ||
-      !ciudad.trim() ||
-      !colonia.trim()
+      !confirmPassword
     ) {
       setError('Por favor, completa todos los campos');
       return;
@@ -122,10 +113,7 @@ export default function UserForm() {
           apellidos: apellidos.trim(),
           email: email.trim(),
           contrasena: password,
-          celular: celular.trim(),
-          ciudad: ciudad.trim(),
-          colonia: colonia.trim(),
-          calle: calle.trim() || null,
+          ciudad: ciudad.trim() || null,
         }),
       });
       const datos = await respuesta.json();
@@ -236,26 +224,6 @@ export default function UserForm() {
           <Text style={styles.requiredMark}>*</Text> Campo obligatorio
         </Text>
 
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Datos de contacto</Text>
-          <TouchableOpacity
-            onPress={() => setVisibleInfo(visibleInfo === 'contact' ? null : 'contact')}
-            accessibilityRole="button"
-            accessibilityLabel="Información sobre los datos de contacto"
-            accessibilityState={{ expanded: visibleInfo === 'contact' }}
-            hitSlop={8}
-          >
-            <Ionicons name="information-circle-outline" size={22} color="#fff" />
-          </TouchableOpacity>
-        </View>
-        {visibleInfo === 'contact' && (
-          <Text style={styles.infoText}>
-            Tu nombre, apellidos y número telefónico se usarán para mantener el contacto
-            entre usuarios, coordinar adopciones y reportar avistamientos o resguardos de
-            mascotas. Tu número solo se compartirá si tú lo autorizas.
-          </Text>
-        )}
-
         <TextInput
           style={styles.input}
           placeholder="Nombre *"
@@ -276,19 +244,8 @@ export default function UserForm() {
           maxLength={50}
         />
 
-        <TextInput
-          style={styles.input}
-          placeholder="Número de celular *"
-          placeholderTextColor="#888"
-          value={celular}
-          onChangeText={setCelular}
-          keyboardType="phone-pad"
-          autoCapitalize="none"
-          maxLength={45}
-        />
-
         <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Zona</Text>
+          <Text style={styles.sectionTitle}>Ubicación opcional</Text>
           <TouchableOpacity
             onPress={() => setVisibleInfo(visibleInfo === 'location' ? null : 'location')}
             accessibilityRole="button"
@@ -301,37 +258,16 @@ export default function UserForm() {
         </View>
         {visibleInfo === 'location' && (
           <Text style={styles.infoText}>
-            Tu ciudad, colonia y calle se usarán para mostrarte publicaciones de adopción
-            y avistamientos cercanos a ti. La calle es opcional.
+            La ciudad es opcional. Para cada aviso puedes compartir la ubicación actual de tu dispositivo.
           </Text>
         )}
 
         <TextInput
           style={styles.input}
-          placeholder="Ciudad *"
+          placeholder="Ciudad (opcional)"
           placeholderTextColor="#888"
           value={ciudad}
           onChangeText={setCiudad}
-          autoCapitalize="words"
-          maxLength={100}
-        />
-
-        <TextInput
-          style={styles.input}
-          placeholder="Colonia *"
-          placeholderTextColor="#888"
-          value={colonia}
-          onChangeText={setColonia}
-          autoCapitalize="words"
-          maxLength={100}
-        />
-
-        <TextInput
-          style={styles.input}
-          placeholder="Calle (opcional)"
-          placeholderTextColor="#888"
-          value={calle}
-          onChangeText={setCalle}
           autoCapitalize="words"
           maxLength={100}
         />

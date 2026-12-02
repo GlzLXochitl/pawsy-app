@@ -7,6 +7,7 @@ import {
   ActivityIndicator,
   Image,
   Platform,
+  RefreshControl,
   ScrollView,
   Text,
   TextInput,
@@ -19,12 +20,9 @@ import {
 import { useAuth } from '../../../context/auth-context';
 import { useProfile } from '../../../context/ProfileContext';
 import { API_BASE_URL as API_URL } from '../../../config/api';
-import { geocodeAddress, getCurrentDeviceLocation, PawsyLocation } from '../../../config/location';
-import { MapLocationPicker } from '../../../components/map-location-picker';
+import { formatPublicationAddress, getCurrentDeviceLocation, PawsyLocation } from '../../../config/location';
 import { PublicationImageGallery } from '../../../components/publication-image-gallery';
-
-const DOG_IMAGE =
-  'https://images.unsplash.com/photo-1552053831-71594a27632d?auto=format&fit=crop&w=900&q=85';
+import { MapLocationPicker } from '../../../components/map-location-picker';
 
 type Publicacion = {
   id: number;
@@ -36,11 +34,13 @@ type Publicacion = {
   nombre_usuario?: string;
   nombre?: string;
   apellidos?: string;
+  foto_perfil?: string | null;
   estado?: string;
   fecha_creacion?: string;
   ciudad?: string | null;
   colonia?: string | null;
   calle?: string | null;
+  ubicacion_error?: boolean;
   likes_count?: number;
   comentarios_count?: number;
 };
@@ -57,10 +57,7 @@ type Comentario = {
   fecha_creacion?: string;
 };
 
-type PublicationLocationType = 'registrada' | 'actual' | 'personalizada';
-type PublicationLocation = PawsyLocation & { tipo: PublicationLocationType };
-
-function getCommentAvatarUrl(fotoPerfil?: string | null): string {
+function getProfileImageUrl(fotoPerfil?: string | null): string {
   if (!fotoPerfil) return `${API_URL}/profile-images/default_avatar.png`;
   if (fotoPerfil.startsWith('http')) return fotoPerfil;
   if (fotoPerfil.startsWith('/profile-images/')) return `${API_URL}${fotoPerfil}`;
@@ -81,6 +78,7 @@ export default function DashboardScreen() {
   const { createPost } = useLocalSearchParams<{ createPost?: string }>();
   const [publicaciones, setPublicaciones] = useState<Publicacion[]>([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [likedIds, setLikedIds] = useState<Record<number, boolean>>({});
   const [comments, setComments] = useState<Record<number, Comentario[]>>({});
@@ -89,12 +87,13 @@ export default function DashboardScreen() {
   const [creating, setCreating] = useState(false);
   const [postTitle, setPostTitle] = useState('');
   const [postDescription, setPostDescription] = useState('');
+  const [postAddress, setPostAddress] = useState('');
   const [postImages, setPostImages] = useState<ImagePicker.ImagePickerAsset[]>([]);
   const [postStatus, setPostStatus] = useState('En búsqueda');
-  const [postLocationMode, setPostLocationMode] = useState<PublicationLocationType | null>(null);
-  const [postLocation, setPostLocation] = useState<PublicationLocation | null>(null);
+  const [postLocation, setPostLocation] = useState<PawsyLocation | null>(null);
+  const [postLocationSource, setPostLocationSource] = useState<'actual' | 'mapa' | null>(null);
   const [resolvingPostLocation, setResolvingPostLocation] = useState(false);
-  const [mapOpen, setMapOpen] = useState(false);
+  const [mapPickerOpen, setMapPickerOpen] = useState(false);
   const [openComments, setOpenComments] = useState<Record<number, boolean>>({});
   const [replyTargets, setReplyTargets] = useState<Record<number, Comentario | null>>({});
   const [commentsCounts, setCommentsCounts] = useState<Record<number, number>>({});
@@ -187,6 +186,15 @@ export default function DashboardScreen() {
     cargarPublicaciones();
   }, [refreshProfile, cargarPublicaciones]));
 
+  const refreshDashboard = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([refreshProfile(), cargarPublicaciones()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const toggleLike = async (postId: number) => {
     if (!user?.id) return;
     const previous = !!likedIds[postId];
@@ -251,47 +259,21 @@ export default function DashboardScreen() {
 
   useEffect(() => {
     if (createOpen) {
-      setPostLocationMode(null);
       setPostLocation(null);
+      setPostLocationSource(null);
+      setPostAddress('');
     }
   }, [createOpen]);
-
-  const abrirSelectorMapa = () => {
-    setMapOpen(true);
-  };
-
-  const seleccionarDireccionRegistrada = async () => {
-    const address = [profile.calle, profile.colonia, profile.ciudad]
-      .filter((part): part is string => !!part?.trim())
-      .join(', ') || profile.ubicacion;
-    if (!address || address === 'Sin ubicación') {
-      Alert.alert('Sin dirección registrada', 'Agrega una dirección en tu perfil o selecciona otra ubicación.');
-      return;
-    }
-
-    setResolvingPostLocation(true);
-    setPostLocation(null);
-    setPostLocationMode('registrada');
-    try {
-      const location = await geocodeAddress(address);
-      setPostLocation({ ...location, tipo: 'registrada' });
-    } catch (locationError) {
-      Alert.alert(
-        'No se encontró la dirección',
-        locationError instanceof Error ? locationError.message : 'Verifica tu dirección registrada e inténtalo nuevamente.',
-      );
-    } finally {
-      setResolvingPostLocation(false);
-    }
-  };
 
   const seleccionarUbicacionActual = async () => {
     setResolvingPostLocation(true);
     setPostLocation(null);
-    setPostLocationMode('actual');
+    setPostLocationSource(null);
     try {
       const location = await getCurrentDeviceLocation();
-      setPostLocation({ ...location, tipo: 'actual' });
+      setPostLocation(location);
+      setPostLocationSource('actual');
+      setPostAddress(location.calle || '');
     } catch (locationError) {
       Alert.alert(
         'No se pudo obtener la ubicación',
@@ -304,8 +286,8 @@ export default function DashboardScreen() {
 
   const crearPublicacion = async () => {
     if (!user?.id || (!postTitle.trim() && !postDescription.trim())) return;
-    if (!postLocation) {
-      Alert.alert('Elige una ubicación', 'Selecciona tu dirección registrada, tu ubicación actual o escribe otro lugar.');
+    if (!postLocation || !postLocationSource) {
+      Alert.alert('Elige una ubicación', 'Usa tu ubicación actual o selecciona un punto en el mapa.');
       return;
     }
     setCreating(true);
@@ -316,11 +298,10 @@ export default function DashboardScreen() {
       formData.append('descripcion', postDescription.trim());
       formData.append('estado', postStatus);
       formData.append('ubicacion', JSON.stringify({
-        tipo: postLocation.tipo,
+        tipo: postLocationSource,
         ciudad: postLocation.ciudad,
         colonia: postLocation.colonia,
-        calle: postLocation.calle,
-        referencias: postLocation.referencias,
+        calle: postAddress.trim() || postLocation.calle,
         latitud: postLocation.latitude,
         longitud: postLocation.longitude,
       }));
@@ -351,10 +332,11 @@ export default function DashboardScreen() {
       setCreateOpen(false);
       setPostTitle('');
       setPostDescription('');
+      setPostAddress('');
       setPostImages([]);
       setPostStatus('En búsqueda');
       setPostLocation(null);
-      setPostLocationMode(null);
+      setPostLocationSource(null);
       await cargarPublicaciones();
     } catch (error) {
       Alert.alert(
@@ -395,9 +377,9 @@ export default function DashboardScreen() {
       .filter((parte): parte is string => typeof parte === 'string' && parte.trim().length > 0)
       .join(' ')
       || (post.nombre_usuario ? `@${post.nombre_usuario}` : 'Usuario de Pawsy');
-    const ubicacion = [post.calle, post.colonia, post.ciudad]
-      .filter((parte): parte is string => typeof parte === 'string' && parte.trim().length > 0)
-      .join(', ') || 'No especificada';
+    const ubicacion = post.ubicacion_error
+      ? 'No se pudo obtener la dirección'
+      : formatPublicationAddress([post.calle, post.colonia, post.ciudad], 'No especificada');
     const fecha = post.fecha_creacion
       ? new Date(post.fecha_creacion).toLocaleString('es-MX', {
           day: '2-digit',
@@ -445,22 +427,19 @@ export default function DashboardScreen() {
     }
   };
 
-  const postsToShow = publicaciones.length > 0
-    ? publicaciones
-    : [{
-        id: 0,
-        usuario_id: user?.id || 0,
-        titulo: 'Carlos Ramirez (Escuela Canina)',
-        descripcion: '¡Hola a todos! 🐾 Ya Efresco servicios de escuela para perros y avestruzamientos positivos. Ayuda a tu lomito a tener una mejor comportamiento. Contáctame por mensaje.',
-        imagen: DOG_IMAGE,
-      } as Publicacion];
-
   return (
     <View style={{ flex: 1, backgroundColor: '#f4f7f5' }}>
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingTop: 8, paddingBottom: 24 }}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void refreshDashboard()}
+            tintColor="#319d88"
+          />
+        }
       >
         {loading && (
           <View style={{ height: 120, justifyContent: 'center', alignItems: 'center' }}>
@@ -469,7 +448,16 @@ export default function DashboardScreen() {
         )}
         {error && <Text style={{ color: '#c0392b', textAlign: 'center', marginBottom: 10 }}>{error}</Text>}
 
-        {postsToShow.map((post) => {
+        {!loading && !error && publicaciones.length === 0 && (
+          <View style={{ backgroundColor: '#fff', margin: 14, padding: 24, alignItems: 'center' }}>
+            <Ionicons name="paw-outline" size={32} color="#8fb5a7" />
+            <Text style={{ color: '#61736b', fontSize: 13, textAlign: 'center', marginTop: 8 }}>
+              Aún no hay publicaciones. ¡Comparte el primer aviso!
+            </Text>
+          </View>
+        )}
+
+        {publicaciones.map((post) => {
           const isLiked = !!likedIds[post.id];
           const totalLikes = (post.likes_count || 0) + (isLiked ? 1 : 0);
           const postComments = comments[post.id] || [];
@@ -480,10 +468,9 @@ export default function DashboardScreen() {
               : post.comentarios_count ?? 0);
           const author = post.nombre_usuario || profile.usuario || 'Carlos Ramirez';
           const isOwnPost = post.usuario_id === user?.id;
-          const postLocation = [post.calle, post.colonia, post.ciudad]
-            .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-            .join(', ');
-          const location = postLocation || (isOwnPost ? profile.ubicacion : 'Ubicación no disponible');
+          const location = post.ubicacion_error
+            ? 'No se pudo obtener la dirección'
+            : formatPublicationAddress([post.calle, post.colonia, post.ciudad]);
           const status = post.estado || 'En búsqueda';
           const statusStyle =
             status === 'Encontrado'
@@ -495,7 +482,7 @@ export default function DashboardScreen() {
             ? post.imagenes
             : post.imagen
               ? [post.imagen]
-              : [DOG_IMAGE];
+              : [];
           const resolvedImageUrls = imageUrls.map((image) =>
             image.startsWith('http') ? image : `${API_URL}${image}`,
           );
@@ -505,7 +492,7 @@ export default function DashboardScreen() {
               style={{ flexDirection: 'row', alignItems: 'flex-start', marginBottom: 10 }}
             >
               <Image
-                source={{ uri: getCommentAvatarUrl(comment.foto_perfil) }}
+                source={{ uri: getProfileImageUrl(comment.foto_perfil) }}
                 style={{
                   width: 34,
                   height: 34,
@@ -573,7 +560,11 @@ export default function DashboardScreen() {
                   overflow: 'hidden',
                 }}>
                   <Image
-                    source={{ uri: `${API_URL}/profile-images/default_avatar.png` }}
+                    source={{
+                      uri: getProfileImageUrl(
+                        isOwnPost ? profile.foto_perfil : post.foto_perfil,
+                      ),
+                    }}
                     style={{ width: 42, height: 42 }}
                   />
                 </View>
@@ -649,8 +640,11 @@ export default function DashboardScreen() {
                 </Text>
               </View>
 
+              <Text style={{ paddingHorizontal: 14, color: '#263b33', fontSize: 17, fontWeight: '800', lineHeight: 22, marginBottom: 5 }}>
+                {post.titulo?.trim() || 'Mascota reportada'}
+              </Text>
               <Text style={{ paddingHorizontal: 14, color: '#3f4b46', fontSize: 14, lineHeight: 20, marginBottom: 12 }}>
-                {post.descripcion || post.titulo || 'Sin descripción'}
+                {post.descripcion?.trim() || 'Sin descripción'}
               </Text>
 
               <PublicationImageGallery
@@ -683,8 +677,8 @@ export default function DashboardScreen() {
                   </TouchableOpacity>
                 </View>
 
-                <View style={{ borderTopWidth: 1, borderTopColor: '#ececec', marginTop: 8, paddingTop: 6 }}>
-                  {openComments[post.id] && (
+                {openComments[post.id] && (
+                  <View style={{ borderTopWidth: 1, borderTopColor: '#ececec', marginTop: 8, paddingTop: 6 }}>
                     <View style={{ marginBottom: 8 }}>
                       {postComments.length === 0 ? (
                         <Text style={{ color: '#888', fontSize: 12, marginBottom: 7 }}>
@@ -692,62 +686,61 @@ export default function DashboardScreen() {
                         </Text>
                       ) : postComments.map(renderComment)}
                     </View>
-                  )}
-
-                  {replyTargets[post.id] ? (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
-                      <Text style={{ flex: 1, color: '#71827a', fontSize: 12 }}>
-                        Respondiendo a @{replyTargets[post.id]?.nombre_usuario || 'Usuario'}
-                      </Text>
+                    {replyTargets[post.id] ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
+                        <Text style={{ flex: 1, color: '#71827a', fontSize: 12 }}>
+                          Respondiendo a @{replyTargets[post.id]?.nombre_usuario || 'Usuario'}
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => {
+                            setReplyTargets((prev) => ({ ...prev, [post.id]: null }));
+                            setCommentDrafts((prev) => ({
+                              ...prev,
+                              [post.id]: (prev[post.id] || '').replace(/^@\S+\s*/, ''),
+                            }));
+                          }}
+                        >
+                          <Text style={{ color: '#4b9d88', fontSize: 12, fontWeight: '700' }}>Cancelar</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : null}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
+                      <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#bac7bd', marginRight: 8 }}>
+                        <Image
+                          source={{ uri: getProfileImageUrl(profile.foto_perfil) }}
+                          style={{ width: 32, height: 32, borderRadius: 16 }}
+                        />
+                      </View>
+                      <TextInput
+                        value={commentDrafts[post.id] || ''}
+                        onChangeText={(text) => setCommentDrafts((prev) => ({ ...prev, [post.id]: text }))}
+                        placeholder={replyTargets[post.id] ? 'Escribe tu respuesta...' : 'Escribe un comentario...'}
+                        placeholderTextColor="#999"
+                        style={{
+                          flex: 1,
+                          height: 36,
+                          borderRadius: 16,
+                          backgroundColor: '#f1f1f1',
+                          paddingHorizontal: 12,
+                          fontSize: 13,
+                        }}
+                      />
                       <TouchableOpacity
-                        onPress={() => {
-                          setReplyTargets((prev) => ({ ...prev, [post.id]: null }));
-                          setCommentDrafts((prev) => ({
-                            ...prev,
-                            [post.id]: (prev[post.id] || '').replace(/^@\S+\s*/, ''),
-                          }));
+                        onPress={() => enviarComentario(post.id)}
+                        style={{
+                          marginLeft: 7,
+                          height: 32,
+                          borderRadius: 16,
+                          backgroundColor: '#47a9d1',
+                          paddingHorizontal: 12,
+                          justifyContent: 'center',
                         }}
                       >
-                        <Text style={{ color: '#4b9d88', fontSize: 12, fontWeight: '700' }}>Cancelar</Text>
+                        <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Enviar</Text>
                       </TouchableOpacity>
                     </View>
-                  ) : null}
-                  <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
-                    <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#bac7bd', marginRight: 8 }}>
-                      <Image
-                        source={{ uri: `${API_URL}/profile-images/default_avatar.png` }}
-                        style={{ width: 32, height: 32, borderRadius: 16 }}
-                      />
-                    </View>
-                    <TextInput
-                      value={commentDrafts[post.id] || ''}
-                      onChangeText={(text) => setCommentDrafts((prev) => ({ ...prev, [post.id]: text }))}
-                      placeholder={replyTargets[post.id] ? 'Escribe tu respuesta...' : 'Escribe un comentario...'}
-                      placeholderTextColor="#999"
-                      style={{
-                        flex: 1,
-                        height: 36,
-                        borderRadius: 16,
-                        backgroundColor: '#f1f1f1',
-                        paddingHorizontal: 12,
-                        fontSize: 13,
-                      }}
-                    />
-                    <TouchableOpacity
-                      onPress={() => enviarComentario(post.id)}
-                      style={{
-                        marginLeft: 7,
-                        height: 32,
-                        borderRadius: 16,
-                        backgroundColor: '#47a9d1',
-                        paddingHorizontal: 12,
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Enviar</Text>
-                    </TouchableOpacity>
                   </View>
-                </View>
+                )}
               </View>
             </View>
           );
@@ -861,43 +854,32 @@ export default function DashboardScreen() {
             <Text style={{ color: '#38554a', fontSize: 12, fontWeight: '800', marginBottom: 7 }}>
               Ubicación del aviso
             </Text>
-            <View style={{ flexDirection: 'row', gap: 6, marginBottom: 9 }}>
-              {[
-                { key: 'registrada' as const, label: 'Registrada', action: seleccionarDireccionRegistrada },
-                { key: 'actual' as const, label: 'Actual', action: seleccionarUbicacionActual },
-                { key: 'personalizada' as const, label: 'Otra', action: abrirSelectorMapa },
-              ].map((option) => (
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 9 }}>
+              <TouchableOpacity
+                onPress={seleccionarUbicacionActual}
+                disabled={resolvingPostLocation}
+                style={{
+                  flex: 1,
+                  height: 40,
+                  borderRadius: 9,
+                  backgroundColor: '#edf7f4',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: resolvingPostLocation ? 0.6 : 1,
+                }}
+              >
+                <Ionicons name="locate-outline" size={16} color="#319d88" />
+                <Text style={{ color: '#319d88', fontSize: 11, fontWeight: '800', marginLeft: 6 }}>
+                  Ubicación actual
+                </Text>
+              </TouchableOpacity>
+              {Platform.OS !== 'web' && (
                 <TouchableOpacity
-                  key={option.key}
-                  onPress={option.action}
-                  disabled={resolvingPostLocation}
+                  onPress={() => setMapPickerOpen(true)}
+                  disabled={resolvingPostLocation || creating}
                   style={{
                     flex: 1,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    minHeight: 36,
-                    paddingHorizontal: 5,
-                    borderRadius: 8,
-                    backgroundColor: postLocationMode === option.key ? '#47a9d1' : '#edf2f0',
-                  }}
-                >
-                  <Text style={{
-                    color: postLocationMode === option.key ? '#fff' : '#52665d',
-                    fontSize: 10,
-                    fontWeight: '700',
-                  }}>
-                    {option.label}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            {postLocationMode === 'personalizada' && (
-              <View style={{ marginBottom: 9 }}>
-                <TouchableOpacity
-                  onPress={abrirSelectorMapa}
-                  disabled={resolvingPostLocation}
-                  style={{
                     height: 40,
                     borderRadius: 9,
                     backgroundColor: '#edf7f4',
@@ -908,11 +890,11 @@ export default function DashboardScreen() {
                 >
                   <Ionicons name="map-outline" size={16} color="#319d88" />
                   <Text style={{ color: '#319d88', fontSize: 11, fontWeight: '800', marginLeft: 6 }}>
-                    Colocar punto en el mapa
+                    Elegir en mapa
                   </Text>
                 </TouchableOpacity>
-              </View>
-            )}
+              )}
+            </View>
 
             <View style={{
               flexDirection: 'row',
@@ -928,14 +910,30 @@ export default function DashboardScreen() {
                 {resolvingPostLocation
                   ? 'Buscando la ubicación...'
                   : postLocation
-                    ? `Se publicará desde: ${postLocation.label}`
-                    : 'Elige una dirección registrada, tu ubicación actual o escribe otro lugar.'}
+                    ? `${postLocationSource === 'mapa' ? 'Punto del mapa' : 'Ubicación actual'}: ${postLocation.label}`
+                    : 'La publicación usará la ciudad, colonia y calle detectadas desde tu dispositivo.'}
               </Text>
               {resolvingPostLocation ? <ActivityIndicator size="small" color="#4a9aa1" /> : null}
             </View>
+            <TextInput
+              value={postAddress}
+              onChangeText={setPostAddress}
+              placeholder="Calle o referencia (opcional)"
+              maxLength={100}
+              style={{
+                borderWidth: 1,
+                borderColor: '#dce7e1',
+                borderRadius: 9,
+                paddingHorizontal: 11,
+                height: 42,
+                color: '#344a40',
+                fontSize: 12,
+                marginBottom: 10,
+              }}
+            />
             {!postLocation ? (
               <Text style={{ color: '#87958e', fontSize: 10, marginBottom: 10 }}>
-                Pawsy necesita la ubicación del aviso para incluirlo en las búsquedas cercanas.
+                Selecciona la ubicación del aviso. Si no se detecta la dirección, puedes escribir una referencia.
               </Text>
             ) : null}
 
@@ -961,9 +959,9 @@ export default function DashboardScreen() {
 
             <TouchableOpacity
               onPress={crearPublicacion}
-              disabled={creating || resolvingPostLocation || !postLocation}
+              disabled={creating || resolvingPostLocation || !postLocation || !postLocationSource}
               style={{
-                backgroundColor: creating || resolvingPostLocation || !postLocation ? '#8bbeca' : '#47a9d1',
+                backgroundColor: creating || resolvingPostLocation || !postLocation || !postLocationSource ? '#8bbeca' : '#47a9d1',
                 borderRadius: 10,
                 alignItems: 'center',
                 paddingVertical: 13,
@@ -979,12 +977,13 @@ export default function DashboardScreen() {
       </Modal>
 
       <MapLocationPicker
-        visible={mapOpen}
-        onClose={() => setMapOpen(false)}
+        visible={mapPickerOpen}
+        onClose={() => setMapPickerOpen(false)}
         initialLocation={postLocation}
         onSelect={(location) => {
-          setPostLocationMode('personalizada');
-          setPostLocation({ ...location, tipo: 'personalizada' });
+          setPostLocation(location);
+          setPostLocationSource('mapa');
+          setPostAddress(location.calle || '');
         }}
       />
     </View>

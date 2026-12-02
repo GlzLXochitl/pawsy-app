@@ -12,21 +12,23 @@ import {
 } from 'react-native';
 import { API_BASE_URL } from '../../config/api';
 import { useAuth } from '../../context/auth-context';
+import { getPasswordGuidelines } from '../../utils/password-guidelines';
 
 export default function ChangePassword() {
   const { user, accessToken } = useAuth();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [saving, setSaving] = useState(false);
+  const passwordGuidelines = getPasswordGuidelines(newPassword);
+  const passwordsMatch = confirmPassword.length > 0 && newPassword === confirmPassword;
 
   const changePassword = async () => {
     if (!currentPassword || !newPassword || !confirmPassword) {
       Alert.alert('Faltan datos', 'Completa los tres campos para continuar.');
-      return;
-    }
-    if (newPassword.length < 8 || newPassword.length > 25) {
-      Alert.alert('Contraseña no válida', 'Usa entre 8 y 25 caracteres.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -75,29 +77,45 @@ export default function ChangePassword() {
     value: string,
     onChangeText: (text: string) => void,
     placeholder: string,
+    visible: boolean,
+    setVisible: (visible: boolean) => void,
   ) => (
     <View style={{ marginBottom: 15 }}>
       <Text style={{ color: '#36514a', fontSize: 13, fontWeight: '700', marginBottom: 6 }}>{label}</Text>
-      <TextInput
-        value={value}
-        onChangeText={onChangeText}
-        placeholder={placeholder}
-        placeholderTextColor="#97a49f"
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        maxLength={25}
-        style={{
-          height: 48,
-          backgroundColor: '#fff',
-          borderWidth: 1,
-          borderColor: '#dce7e1',
-          borderRadius: 12,
-          paddingHorizontal: 13,
-          color: '#28332f',
-          fontSize: 15,
-        }}
-      />
+      <View style={{
+        height: 48,
+        backgroundColor: '#fff',
+        borderWidth: 1,
+        borderColor: '#dce7e1',
+        borderRadius: 12,
+        paddingHorizontal: 13,
+        flexDirection: 'row',
+        alignItems: 'center',
+      }}>
+        <TextInput
+          value={value}
+          onChangeText={onChangeText}
+          placeholder={placeholder}
+          placeholderTextColor="#97a49f"
+          secureTextEntry={!visible}
+          autoCapitalize="none"
+          autoCorrect={false}
+          maxLength={25}
+          style={{ flex: 1, color: '#28332f', fontSize: 15 }}
+        />
+        <TouchableOpacity
+          onPress={() => setVisible(!visible)}
+          accessibilityRole="button"
+          accessibilityLabel={visible ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+          hitSlop={8}
+        >
+          <Ionicons
+            name={visible ? 'eye-off-outline' : 'eye-outline'}
+            size={22}
+            color="#64746f"
+          />
+        </TouchableOpacity>
+      </View>
     </View>
   );
 
@@ -114,11 +132,58 @@ export default function ChangePassword() {
       <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 32 }} keyboardShouldPersistTaps="handled">
         <View style={{ backgroundColor: '#fff', borderRadius: 16, padding: 16 }}>
           <Text style={{ color: '#71827a', fontSize: 13, lineHeight: 19, marginBottom: 17 }}>
-            Confirma tu contraseña actual y elige una nueva de 8 a 25 caracteres.
+            Confirma tu contraseña actual y elige una nueva de hasta 25 caracteres. Las recomendaciones de seguridad son opcionales.
           </Text>
-          {renderPasswordField('Contraseña actual', currentPassword, setCurrentPassword, 'Escribe tu contraseña actual')}
-          {renderPasswordField('Nueva contraseña', newPassword, setNewPassword, 'Escribe una nueva contraseña')}
-          {renderPasswordField('Confirmar nueva contraseña', confirmPassword, setConfirmPassword, 'Repite la nueva contraseña')}
+          {renderPasswordField(
+            'Contraseña actual',
+            currentPassword,
+            setCurrentPassword,
+            'Escribe tu contraseña actual',
+            showCurrentPassword,
+            setShowCurrentPassword,
+          )}
+          {renderPasswordField(
+            'Nueva contraseña',
+            newPassword,
+            setNewPassword,
+            'Escribe una nueva contraseña',
+            showNewPassword,
+            setShowNewPassword,
+          )}
+          <View style={{ gap: 8, marginTop: -4, marginBottom: 14 }}>
+            {passwordGuidelines.map(({ label, met }) => (
+              <View key={label} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons
+                  name={met ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={18}
+                  color={met ? '#287a54' : '#71827d'}
+                />
+                <Text style={{ color: met ? '#1f6845' : '#42534e', fontSize: 13 }}>
+                  {label}
+                </Text>
+              </View>
+            ))}
+          </View>
+          {renderPasswordField(
+            'Confirmar nueva contraseña',
+            confirmPassword,
+            setConfirmPassword,
+            'Repite la nueva contraseña',
+            showConfirmPassword,
+            setShowConfirmPassword,
+          )}
+          {confirmPassword.length > 0 && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: -8, marginBottom: 12 }}>
+              <Ionicons
+                name={passwordsMatch ? 'checkmark-circle' : 'close-circle'}
+                size={18}
+                color={passwordsMatch ? '#287a54' : '#b33b3b'}
+              />
+              <Text style={{ color: passwordsMatch ? '#1f6845' : '#9b2f2f', fontSize: 13 }}>
+                {passwordsMatch ? 'Las contraseñas coinciden' : 'Las contraseñas no coinciden'}
+              </Text>
+            </View>
+          )}
           <TouchableOpacity
             onPress={changePassword}
             disabled={saving}
